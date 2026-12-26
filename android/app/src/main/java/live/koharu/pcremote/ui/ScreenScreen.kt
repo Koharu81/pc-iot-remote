@@ -30,6 +30,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -68,14 +69,14 @@ import kotlin.math.hypot
 import kotlin.math.min
 import kotlin.math.roundToInt
 
-private val KEY_BUTTONS = listOf(
+internal val KEY_BUTTONS = listOf(
     "Enter" to "Enter", "Backspace" to "⌫", "Tab" to "Tab", "Esc" to "Esc", "Win" to "Win",
     "Ctrl+C" to "Ctrl+C", "Ctrl+V" to "Ctrl+V", "Alt+Tab" to "Alt+Tab",
     "ArrowUp" to "↑", "ArrowDown" to "↓", "ArrowLeft" to "←", "ArrowRight" to "→",
 )
 
 @Composable
-fun ScreenScreen(state: UiState, vm: PcRemoteViewModel, modifier: Modifier = Modifier) {
+fun ScreenScreen(state: UiState, vm: PcRemoteViewModel, modifier: Modifier = Modifier, onOpenFullscreen: (() -> Unit)? = null) {
     val screen by vm.screen.collectAsStateWithLifecycle()
     val frame by vm.frame.collectAsStateWithLifecycle()
     val keyboard = LocalSoftwareKeyboardController.current
@@ -93,22 +94,6 @@ fun ScreenScreen(state: UiState, vm: PcRemoteViewModel, modifier: Modifier = Mod
     var canvasSize by remember { mutableStateOf(IntSize.Zero) }
     var keyText by remember { mutableStateOf("") }
 
-    val gesture = remember { ScreenGestures() }
-    gesture.mode = screen.mode
-    gesture.width = screen.width
-    gesture.height = screen.height
-    gesture.canvasSize = canvasSize
-    gesture.zoom = { zoom }
-    gesture.setZoom = { zoom = it }
-    gesture.pan = { pan }
-    gesture.setPan = { pan = it }
-    gesture.onRelMove = { dx, dy -> vm.screenMoveRel(dx, dy) }
-    gesture.onClick = { button -> vm.screenClick(button) }
-    gesture.onDown = { vm.screenMouseDown("left") }
-    gesture.onUp = { vm.screenMouseUp("left") }
-    gesture.onScroll = { dy -> vm.screenScroll(dy) }
-    gesture.onTapAt = { nx, ny -> vm.screenClickAt(nx, ny) }
-
     Column(
         modifier = modifier
             .fillMaxSize()
@@ -119,13 +104,23 @@ fun ScreenScreen(state: UiState, vm: PcRemoteViewModel, modifier: Modifier = Mod
         SectionCard(
             title = "원격 화면",
             trailing = {
-                Text(
-                    text = if (screen.viewing) {
-                        "${screen.fps} fps" + if (screen.width > 0) " · ${screen.width}×${screen.height}" else ""
-                    } else "– fps",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = if (screen.viewing) {
+                            "${screen.fps} fps" + if (screen.width > 0) " · ${screen.width}×${screen.height}" else ""
+                        } else "– fps",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    if (screen.viewing && onOpenFullscreen != null) {
+                        TextButton(
+                            onClick = { onOpenFullscreen() },
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                        ) {
+                            Text("전체 화면", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
             },
         ) {
             if (state.features.contains("screen").not() && state.authenticated) {
@@ -151,13 +146,14 @@ fun ScreenScreen(state: UiState, vm: PcRemoteViewModel, modifier: Modifier = Mod
                 .aspectRatio(aspect)
                 .clip(RoundedCornerShape(16.dp))
                 .background(Color.Black)
-                .onSizeChanged { canvasSize = it },
+                .onSizeChanged { canvasSize = it }
+                .clickable {
+                    // Tapping the PC screen preview opens immersive fullscreen
+                    // (gestures like click/drag/pinch work inside fullscreen).
+                    if (screen.viewing) onOpenFullscreen?.invoke() else if (!screen.starting) vm.startScreen()
+                },
         ) {
-            Canvas(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .pointerInteropFilter { event -> gesture.onEvent(event) },
-            ) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
                 val img = frame
                 if (img != null) {
                     val fit = min(size.width / img.width, size.height / img.height)
@@ -178,7 +174,7 @@ fun ScreenScreen(state: UiState, vm: PcRemoteViewModel, modifier: Modifier = Mod
                     text = when {
                         screen.starting -> "화면 연결 중…"
                         screen.error != null -> screen.error ?: ""
-                        else -> "화면 보기 시작을 누르면 PC 화면이 표시됩니다."
+                        else -> "탭하여 화면 보기 시작"
                     },
                     color = Color(0xFFB0B0B5),
                     style = MaterialTheme.typography.bodySmall,
@@ -187,6 +183,22 @@ fun ScreenScreen(state: UiState, vm: PcRemoteViewModel, modifier: Modifier = Mod
                         .align(Alignment.Center)
                         .padding(24.dp),
                 )
+            } else if (onOpenFullscreen != null) {
+                Surface(
+                    color = Color(0x99000000),
+                    shape = RoundedCornerShape(999.dp),
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(8.dp),
+                ) {
+                    Text(
+                        text = "⛶ 탭하여 전체 화면",
+                        color = Color.White,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    )
+                }
             }
         }
 
@@ -227,12 +239,11 @@ fun ScreenScreen(state: UiState, vm: PcRemoteViewModel, modifier: Modifier = Mod
         }
 
         Text(
-            text = when (screen.mode) {
-                TouchMode.TOUCHPAD ->
-                    "터치패드: 드래그=커서 이동 · 탭=왼쪽 클릭 · 두 손가락 탭=오른쪽 클릭 · 두 손가락 드래그=스크롤 · 길게 눌러 드래그=끌기"
-                TouchMode.DIRECT ->
-                    "직접 터치: 화면의 원하는 위치를 탭하면 그 좌표로 이동해 클릭합니다 (선택한 모니터의 실제 위치 기준). 두 손가락으로 확대/이동, 한 손가락 드래그=화면 이동"
-            },
+            text = (if (screen.mode == TouchMode.TOUCHPAD)
+                "터치패드: 드래그=커서 이동 · 탭=왼쪽 클릭 · 두 손가락 탭=오른쪽 클릭 · 두 손가락 드래그=스크롤 · 길게 눌러 드래그=끌기"
+            else
+                "직접 터치: 화면의 원하는 위치를 탭하면 그 좌표로 이동해 클릭합니다 (선택한 모니터의 실제 위치 기준). 두 손가락으로 확대/이동, 한 손가락 드래그=화면 이동") +
+                "\n위 화면을 탭하면 전체 화면으로 열립니다 (안드로이드 뒤로 가기로 닫기).",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(horizontal = 4.dp),
@@ -411,7 +422,7 @@ private fun SoftButton(
  *  - Direct touch: tap = exact normalized coordinate click, one-finger drag = pan,
  *    two-finger pinch = zoom + pan of the view.
  */
-private class ScreenGestures {
+internal class ScreenGestures {
     var mode: TouchMode = TouchMode.TOUCHPAD
     var width: Int = 0
     var height: Int = 0

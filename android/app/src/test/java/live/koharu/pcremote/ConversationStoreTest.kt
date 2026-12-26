@@ -137,4 +137,26 @@ class ConversationStoreTest {
         assertEquals(15, title.length)
         assertFalse(title.any { it.isSurrogate() })
     }
+
+    @Test
+    fun diagnosticsRoundTripIsPersistedAndCapped() {
+        val dir = File(System.getProperty("java.io.tmpdir"), "pc-remote-diag-test-${System.nanoTime()}")
+        val file = File(dir, "conversations.json")
+        val store = ConversationStore(file)
+        val raw = "원본 응답:\n{\"final\":false}"
+        val conv = Conversation(
+            id = "c2", title = "디버그",
+            turns = listOf(
+                ChatTurn(id = 1L, role = "assistant", text = "로컬 대체 응답", diagnostics = raw),
+                ChatTurn(id = 2L, role = "assistant", text = "긴 진단", diagnostics = "x".repeat(5000)),
+            ),
+        )
+        store.save(listOf(conv))
+        val loaded = store.load()
+        assertEquals(raw, loaded[0].turns[0].diagnostics)
+        assertEquals(ConversationStore.MAX_DIAGNOSTICS, loaded[0].turns[1].diagnostics!!.length)
+        // a normal turn without diagnostics stays null
+        assertEquals(null, ChatTurn(id = 3L, role = "assistant", text = "ok").diagnostics)
+        dir.deleteRecursively()
+    }
 }

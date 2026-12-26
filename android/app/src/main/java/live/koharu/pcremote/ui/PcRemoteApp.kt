@@ -33,6 +33,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -71,38 +72,46 @@ fun PcRemoteApp(vm: PcRemoteViewModel = viewModel()) {
 
     PcRemoteTheme(darkTheme = dark) {
         Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .windowInsetsPadding(WindowInsets.systemBars),
-            ) {
-                Column(modifier = Modifier.fillMaxSize()) {
-                    Header(state)
-                    if (state.authenticated) {
-                        var tab by rememberSaveable { mutableIntStateOf(0) }
-                        SegmentedTabs(
-                            tabs = listOf("리모컨", "화면", "AI", "설정"),
-                            selected = tab,
-                            onSelect = { tab = it },
-                            modifier = Modifier.padding(horizontal = 16.dp),
-                        )
-                        Spacer(Modifier.height(8.dp))
-                        when (tab) {
-                            0 -> RemoteScreen(state, vm)
-                            1 -> ScreenScreen(state, vm)
-                            2 -> AiScreen(state, vm)
-                            else -> SettingsScreen(state, vm)
+            Box(modifier = Modifier.fillMaxSize()) {
+                var fullscreen by rememberSaveable { mutableStateOf(false) }
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .windowInsetsPadding(WindowInsets.systemBars),
+                ) {
+                    Column(modifier = Modifier.fillMaxSize()) {
+                        Header(state)
+                        if (state.authenticated) {
+                            var tab by rememberSaveable { mutableIntStateOf(0) }
+                            SegmentedTabs(
+                                tabs = listOf("리모컨", "화면", "AI", "설정"),
+                                selected = tab,
+                                onSelect = { tab = it },
+                                modifier = Modifier.padding(horizontal = 16.dp),
+                            )
+                            Spacer(Modifier.height(8.dp))
+                            when (tab) {
+                                0 -> RemoteScreen(state, vm)
+                                1 -> ScreenScreen(state, vm, onOpenFullscreen = { fullscreen = true })
+                                2 -> AiScreen(state, vm)
+                                else -> SettingsScreen(state, vm)
+                            }
+                        } else {
+                            ConnectPanel(state, vm)
                         }
-                    } else {
-                        ConnectPanel(state, vm)
+                    }
+
+                    if (state.showQrScanner) {
+                        QrScanScreen(
+                            onParsed = { payload -> vm.onQrParsed(payload) },
+                            onClose = { vm.closeQrScanner() },
+                        )
                     }
                 }
 
-                if (state.showQrScanner) {
-                    QrScanScreen(
-                        onParsed = { payload -> vm.onQrParsed(payload) },
-                        onClose = { vm.closeQrScanner() },
-                    )
+                // Fullscreen PC screen overlay: covers the app header/tabs and hides system bars.
+                if (fullscreen && state.authenticated) {
+                    FullscreenScreenScreen(state, vm, onClose = { fullscreen = false })
                 }
 
                 state.message?.let { msg ->

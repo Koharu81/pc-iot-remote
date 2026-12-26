@@ -17,6 +17,8 @@ import live.koharu.pcremote.ai.Conversation
 import live.koharu.pcremote.ai.ConversationStore
 import live.koharu.pcremote.ai.DelayParser
 import live.koharu.pcremote.ai.LocalAi
+import live.koharu.pcremote.ai.LocalIntent
+import live.koharu.pcremote.ai.LocalIntentRouter
 import live.koharu.pcremote.ai.PlannedAction
 import live.koharu.pcremote.ai.StepExchange
 import live.koharu.pcremote.ai.StepLog
@@ -46,6 +48,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -143,6 +146,9 @@ data class UiState(
 
 private data class ToolOutcome(val ok: Boolean, val display: String, val forModel: String)
 
+/** Prompts shorter than this are always assumed to fit Gemini Nano's ~4,000-token window. */
+private const val SAFE_PROMPT_CHARS = 1400
+
 class PcRemoteViewModel(app: Application) : AndroidViewModel(app) {
 
     private val prefs = app.getSharedPreferences("pc_remote_prefs", Context.MODE_PRIVATE)
@@ -179,6 +185,8 @@ class PcRemoteViewModel(app: Application) : AndroidViewModel(app) {
     private var aiTabVisible = false
     private var silentUpdateChecked = false
     private var turnSeq = 1L
+    private var tokenLimitLoaded = false
+    private var tokenLimitValue: Int? = null
 
     // touchpad relative-move accumulator (16 ms send throttle)
     private var relAccX = 0f
@@ -820,10 +828,20 @@ class PcRemoteViewModel(app: Application) : AndroidViewModel(app) {
         }
         appendTurn(convId, ChatTurn(id = nextTurnId(), role = "user", text = q, ts = System.currentTimeMillis()))
 
-        when (s.aiStatus) {
-            is AiStatus.Available -> startAgentRun(convId, q)
-            is AiStatus.Downloadable -> appendAssistantSimple(convId, "Gemini Nano 모델이 아직 다운로드되지 않았어요. 위의 '모델 다운로드'를 먼저 눌러 주세요.")
-            is AiStatus.Downloading -> appendAssistantSimple(convId, "Gemini Nano 모델을 다운로드하는 중이에요. 완료되면 다시 물어봐 주세요.")
+        // 1) Unmistakable Korean PC commands / status / notification summaries are routed
+        //    deterministically, so they work even when Gemini Nano fails or is offline.
+        val local = LocalIntentRouter.route(
+            request = q,
+            telemetry = s.telemetry,
+            scheduled = s.scheduled,
+            nowMillis = System.currentTimeMillis(),
+            knownApps = NotificationStore.knownApps(),
+        )
+        when {
+            local != null -> startAgentRun(convId, q, local)
+            s.aiStatus is AiStatus.Available -> startAgentRun(convId, q, null)
+            s.aiStatus is AiStatus.Downloadable -> appendAssistantSimple(convId, "Gemini Nano 모델이 아직 다운로드되지 않았어요. 위의 '모델 다운로드'를 먼저 눌러 주세요.\n(볼륨·재생·전원·PC 상태 요약·알림 정리는 모델 없이도 돼요.)")
+            s.aiStatus is AiStatus.Downloading -> appendAssistantSimple(convId, "Gemini Nano 모델을 다운로드하는 중이에요. 완료되면 다시 물어봐 주세요.")
             else -> handleOfflineReply(convId, q)
         }
     }
@@ -833,15 +851,9 @@ class PcRemoteViewModel(app: Application) : AndroidViewModel(app) {
         saveConversations()
     }
 
-    /** Reply without Gemini Nano: local notifications/status still work; otherwise explain. */
+    /** Reply without Gemini Nano when the local router has no answer. */
     private fun handleOfflineReply(convId: String, q: String) {
-        val notif = detectNotificationQuery(q)
-        val reply = when {
-            notif != null -> localNotificationReply(notif.first)
-            Regex("(상태|요약|cpu|램|메모리|ram|gpu|온도|업타임|사용률)", RegexOption.IGNORE_CASE).containsMatchIn(q) ->
-                "온디바이스 Gemini Nano를 지금은 쓸 수 없어서 로컬 정보만 요약했어요.\n${localStatusSummary(_ui.value.telemetry)}"
-            else -> "온디바이스 Gemini Nano(또는 다운로드된 모델)가 필요해요. 일반 대화는 모델이 준비되면 가능하고, 알림 정리와 PC 상태 요약은 지금도 돼요.\n${localStatusSummary(_ui.value.telemetry)}"
-        }
+        val reply = "온디바이스 Gemini Nano(또는 다운로드된 모델)가 필요해요. 일반 대화는 모델이 준비되면 가능하고, 볼륨·재생·전원·PC 상태 요약·알림 정리는 지금도 돼요.\n${localStatusSummary(_ui.value.telemetry)}"
         appendTurn(convId, ChatTurn(id = nextTurnId(), role = "assistant", text = reply))
         saveConversations()
         val conv = _ui.value.conversations.firstOrNull { it.id == convId }
@@ -849,33 +861,272 @@ class PcRemoteViewModel(app: Application) : AndroidViewModel(app) {
         scheduleSuggestions("run_complete", force = false)
     }
 
-    /** Detect "카톡 알림 요약해줘" style requests without AI. Returns (appQuery or null). */
-    private fun detectNotificationQuery(q: String): Pair<String?, Boolean>? {
-        if (!q.contains("알림")) return null
-        val wants = Regex("(요약|정리|뭐|왔|목록|보여|확인|있어|있나|알려)").containsMatchIn(q)
-        if (!wants) return null
-        val known = NotificationStore.knownApps()
-        val normalizedQ = q.replace(Regex("\\s+"), "").lowercase()
-        var appQuery: String? = null
-        for (pkg in known.keys) {
-            val label = (known[pkg] ?: "").replace(Regex("\\s+"), "").lowercase()
-            if (label.length >= 2 && normalizedQ.contains(label)) {
-                appQuery = label
-                break
-            }
-        }
-        if (appQuery == null) {
-            for (candidate in listOf(
-                "카카오톡", "카톡", "디스코드", "디코", "인스타그램", "인스타", "지메일", "메일", "이메일",
-                "문자", "메시지", "유튜브", "텔레그램", "텔레", "밴드", "네이버", "토스", "쿠팡", "스팀",
-            )) {
-                if (normalizedQ.contains(candidate)) {
-                    appQuery = candidate
-                    break
+    private data class RunResult(val reply: String, val diagnostics: String? = null)
+
+    private class LocalReplyException(message: String) : RuntimeException(message)
+
+    private fun startAgentRun(convId: String, request: String, localIntent: LocalIntent?) {
+        aiJob = viewModelScope.launch {
+            _ui.update { it.copy(aiBusy = true, aiError = null, aiRunningSteps = emptyList(), pendingAction = null) }
+            val liveSteps = ArrayList<StepLog>()
+            var finalReply: String? = null
+            var diagnostics: String? = null
+            var cancelled = false
+            try {
+                val result = if (localIntent != null) {
+                    runLocalIntent(localIntent, request, liveSteps)
+                } else {
+                    runModelAgent(convId, request, liveSteps)
+                }
+                finalReply = result.reply
+                diagnostics = result.diagnostics
+            } catch (e: CancellationException) {
+                cancelled = true
+                throw e
+            } finally {
+                withContext(NonCancellable) {
+                    if (cancelled) {
+                        for (i in liveSteps.indices) {
+                            if (liveSteps[i].status == "running" || liveSteps[i].status == "awaiting") {
+                                liveSteps[i] = liveSteps[i].copy(status = "cancelled", output = "중지됨")
+                            }
+                        }
+                        if (finalReply == null) finalReply = "작업을 중지했어요."
+                    }
+                    val replyText = finalReply ?: "완료했습니다."
+                    appendTurn(
+                        convId,
+                        ChatTurn(
+                            id = nextTurnId(),
+                            role = "assistant",
+                            text = replyText,
+                            steps = liveSteps.toList(),
+                            diagnostics = diagnostics?.takeIf { it.isNotBlank() }?.take(ConversationStore.MAX_DIAGNOSTICS),
+                        )
+                    )
+                    lastRunSummary = buildString {
+                        append("요청: ${request.take(80)} → ")
+                        append(
+                            when {
+                                liveSteps.isNotEmpty() -> liveSteps.joinToString(", ") { "${it.label}(${it.status})" }
+                                localIntent != null -> "로컬 처리(${localIntent.matchedBy})"
+                                else -> "도구 없음(일반 대화)"
+                            }
+                        )
+                    }
+                    _ui.update { it.copy(aiBusy = false, aiRunningSteps = emptyList(), pendingAction = null) }
+                    saveConversations()
+                    val conv = _ui.value.conversations.firstOrNull { it.id == convId }
+                    if (conv != null && !conv.titleGenerated) {
+                        launchTitleGeneration(convId, request, replyText)
+                    }
+                    scheduleSuggestions("run_complete", force = false)
+                    aiJob = null
                 }
             }
         }
-        return appQuery to true
+    }
+
+    // ------------------------------------------------------------ deterministic local routing
+
+    private suspend fun runLocalIntent(local: LocalIntent, request: String, liveSteps: ArrayList<StepLog>): RunResult {
+        if (local.matchedBy == "notification") {
+            return runLocalNotification(local, liveSteps)
+        }
+        if (local.actions.isEmpty()) return RunResult(local.reply)
+        var last: ToolOutcome? = null
+        try {
+            for (action in local.actions) {
+                last = runActionWithUi(action, request, liveSteps) ?: return RunResult("요청을 취소했어요.")
+            }
+        } catch (e: LocalReplyException) {
+            return RunResult(e.message ?: "실행할 동작을 확인하지 못했어요.")
+        }
+        val labels = liveSteps.joinToString(" · ") { it.label }
+        val ok = last?.ok ?: true
+        return if (ok) {
+            RunResult("$labels 완료했어요.")
+        } else {
+            RunResult("$labels 실패: ${last?.display ?: "알 수 없는 오류"}", "로컬 명령 라우터(${local.matchedBy}) 실행 실패")
+        }
+    }
+
+    private suspend fun runLocalNotification(local: LocalIntent, liveSteps: ArrayList<StepLog>): RunResult {
+        val appQuery = local.notificationApp
+        val packages = NotificationFilter.resolve(appQuery, NotificationStore.knownApps())
+        if (packages != null && packages.isEmpty()) {
+            return RunResult("${appQuery ?: "해당 앱"}의 알림을 찾지 못했어요. 알림 접근 권한이 켜져 있는지, 해당 앱 알림이 최근에 왔는지 확인해 주세요.")
+        }
+        val limit = 25
+        val items = NotificationStore.recent(packages, limit)
+        if (items.isEmpty()) {
+            val label = if (appQuery.isNullOrBlank()) "" else "$appQuery "
+            return RunResult("${label}최근 알림이 없어요.")
+        }
+        val list = NotificationFilter.formatList(items, limit)
+        val head = if (appQuery.isNullOrBlank()) "최근 알림 ${items.size}건" else "$appQuery 알림 ${items.size}건"
+        if (!local.notificationSummarize) {
+            return RunResult("$head\n$list")
+        }
+        val idx = liveSteps.size + 1
+        liveSteps.add(StepLog(idx, "${appQuery ?: "최근"} 알림 ${items.size}건 요약", "notifications.summarize", "running"))
+        pushSteps(liveSteps)
+        if (_ui.value.aiStatus !is AiStatus.Available) {
+            liveSteps[idx - 1] = liveSteps[idx - 1].copy(status = "ok", output = "로컬 목록으로 표시 (모델 없음)")
+            pushSteps(liveSteps)
+            return RunResult("$head\n$list")
+        }
+        // Short dedicated prompt — the same tiny shape that works reliably for title summaries.
+        val gen = ai.generateDetailed(AiPlanner.buildNotificationSummaryPrompt(list))
+        val output = gen.getOrNull()
+        val summary = output?.text?.trim()
+        return if (!summary.isNullOrBlank()) {
+            liveSteps[idx - 1] = liveSteps[idx - 1].copy(status = "ok", output = summary.take(200))
+            pushSteps(liveSteps)
+            RunResult(summary)
+        } else {
+            val err = gen.exceptionOrNull()?.message ?: "빈 응답"
+            liveSteps[idx - 1] = liveSteps[idx - 1].copy(status = "error", output = "요약 실패 — 원본 목록 표시")
+            pushSteps(liveSteps)
+            val diag = buildString {
+                append("알림 요약 모델 오류: ").append(err)
+                output?.let { append("\n(").append(it.metaLine()).append(")") }
+                append("\n원본 응답:\n").append(output?.text ?: "(없음)")
+            }
+            RunResult("$head\n$list", diag)
+        }
+    }
+
+    /** Delay safety + step card + confirmation + execution for one action. Returns null when the user rejected it. */
+    private suspend fun runActionWithUi(action: PlannedAction, request: String, liveSteps: ArrayList<StepLog>): ToolOutcome? {
+        val decision = AiPlanner.applyDelaySafetyToAction(action, request)
+        if (decision.clarification != null || decision.action == null) {
+            throw LocalReplyException(decision.clarification ?: "실행할 동작을 확인하지 못했어요.")
+        }
+        val act = decision.action
+        val idx = liveSteps.size + 1
+        val delayNote = if (act.isPowerCommand() && (act.delaySec ?: 0L) > 0L) " · ${DelayParser.formatDuration(act.delaySec ?: 0L)} 뒤" else ""
+        liveSteps.add(StepLog(idx, act.label + delayNote, act.argsSummary(), "running"))
+        pushSteps(liveSteps)
+
+        if (AiPlanner.requiresConfirmation(act, _ui.value.autonomy)) {
+            liveSteps[idx - 1] = liveSteps[idx - 1].copy(status = "awaiting")
+            pushSteps(liveSteps)
+            _ui.update { it.copy(pendingAction = act) }
+            val approved = awaitConfirmation()
+            _ui.update { it.copy(pendingAction = null) }
+            if (!approved) {
+                liveSteps[idx - 1] = liveSteps[idx - 1].copy(status = "cancelled", output = "사용자가 취소함")
+                pushSteps(liveSteps)
+                return null
+            }
+            liveSteps[idx - 1] = liveSteps[idx - 1].copy(status = "running")
+            pushSteps(liveSteps)
+        }
+
+        val outcome = executeAction(act)
+        liveSteps[idx - 1] = liveSteps[idx - 1].copy(
+            status = if (outcome.ok) "ok" else "error",
+            output = outcome.display.take(300),
+        )
+        pushSteps(liveSteps)
+        return outcome
+    }
+
+    // ------------------------------------------------------------ on-device model agent
+
+    private suspend fun runModelAgent(convId: String, request: String, liveSteps: ArrayList<StepLog>): RunResult {
+        val history = ArrayList<StepExchange>()
+        var lastActionResult = ""
+        var parseErrors = 0
+        var lastRaw = ""
+        val maxSteps = 6
+        for (stepNo in 1..maxSteps) {
+            if (!currentCoroutineContext().isActive) break
+            val s = _ui.value
+            val prompt = buildBudgetedStepPrompt(
+                userRequest = request,
+                history = history,
+                telemetry = s.telemetry,
+                scheduled = s.scheduled,
+                nowMillis = System.currentTimeMillis(),
+                autonomy = s.autonomy,
+                conversationContext = conversationContext(convId, excludeLastUserText = request),
+            )
+            val gen = ai.generateDetailed(prompt)
+            if (gen.isFailure) {
+                val reason = gen.exceptionOrNull()?.message ?: "알 수 없는 오류"
+                val diag = "모델 호출 실패: $reason"
+                return if (history.isEmpty()) {
+                    val fallback = localFallbackReply(request, s.telemetry)
+                    if (fallback != null) RunResult(fallback, "$diag\n로컬 대체 응답 사용")
+                    else RunResult("Gemini Nano 응답에 실패했어요: $reason", diag)
+                } else {
+                    RunResult("도구 실행까지만 완료했어요.\n$lastActionResult", diag)
+                }
+            }
+            val output = gen.getOrThrow()
+            val raw = output.text
+            lastRaw = raw
+            val step = AiPlanner.parseStepResponse(raw)
+            if (step.error != null) {
+                parseErrors++
+                if (parseErrors >= 2) {
+                    val fallback = localFallbackReply(request, s.telemetry)
+                    val diag = "파싱 오류: ${step.error}\n(${output.metaLine()})\n원본 응답:\n$raw"
+                    return RunResult(
+                        fallback ?: "AI 응답을 해석하지 못했어요. 아래 '원본 응답 보기'를 확인해 주세요.",
+                        diag,
+                    )
+                }
+                history.add(StepExchange("(형식 오류)", "${step.error}. 올바른 JSON 도구 호출 또는 최종 답변 하나만 출력하라."))
+                continue
+            }
+            if (step.final || step.action == null) {
+                val text = step.reply.trim()
+                if (text.isNotEmpty()) return RunResult(text)
+                val fallback = localFallbackReply(request, s.telemetry)
+                if (fallback != null) {
+                    return RunResult(fallback, "모델 응답이 비어 있어 로컬 대체 응답을 사용했습니다.\n(${output.metaLine()})\n원본 응답:\n$raw")
+                }
+                return RunResult("응답이 비어 있어요. 다시 물어봐 줄래요?", "모델 빈 응답 (${output.metaLine()})\n원본 응답:\n$raw")
+            }
+            val outcome = try {
+                runActionWithUi(step.action, request, liveSteps)
+            } catch (e: LocalReplyException) {
+                return RunResult(e.message ?: "실행할 동작을 확인하지 못했어요.")
+            } ?: return RunResult("요청을 취소했어요.")
+            history.add(StepExchange(toolLine(step.action), outcome.forModel.take(1600)))
+            lastActionResult = outcome.display
+        }
+        return if (lastActionResult.isNotBlank()) {
+            RunResult(
+                "최대 ${6}단계까지 진행했어요. 마지막 결과:\n$lastActionResult",
+                lastRaw.takeIf { it.isNotBlank() }?.let { "모델 원본 응답(마지막 단계):\n$it" },
+            )
+        } else {
+            val fallback = localFallbackReply(request, _ui.value.telemetry)
+            RunResult(
+                fallback ?: "요청을 처리하지 못했어요. 다르게 말해 줄까요?",
+                lastRaw.takeIf { it.isNotBlank() }?.let { "모델 원본 응답(마지막 단계):\n$it" },
+            )
+        }
+    }
+
+    /** Safety net when the model fails on a request the deterministic router can at least partially answer. */
+    private fun localFallbackReply(request: String, telemetry: Telemetry?): String? {
+        val local = LocalIntentRouter.route(
+            request = request,
+            telemetry = telemetry,
+            scheduled = _ui.value.scheduled,
+            nowMillis = System.currentTimeMillis(),
+            knownApps = NotificationStore.knownApps(),
+        ) ?: return null
+        return when {
+            local.reply.isNotBlank() -> local.reply
+            local.matchedBy == "notification" -> localNotificationReply(local.notificationApp)
+            else -> null
+        }
     }
 
     private fun localNotificationReply(appQuery: String?): String {
@@ -892,122 +1143,55 @@ class PcRemoteViewModel(app: Application) : AndroidViewModel(app) {
         return "$head\n${NotificationFilter.formatList(items, 20)}"
     }
 
-    private fun startAgentRun(convId: String, request: String) {
-        aiJob = viewModelScope.launch {
-            _ui.update { it.copy(aiBusy = true, aiError = null, aiRunningSteps = emptyList(), pendingAction = null) }
-            val history = ArrayList<StepExchange>()
-            val liveSteps = ArrayList<StepLog>()
-            var finalReply: String? = null
-            var cancelled = false
-            var lastActionResult = ""
-            try {
-                var stepNo = 0
-                val maxSteps = 6
-                while (stepNo < maxSteps) {
-                    stepNo++
-                    if (!isActive) break
-                    val s = _ui.value
-                    val prompt = AiPlanner.buildStepPrompt(
-                        userRequest = request,
-                        history = history,
-                        telemetry = s.telemetry,
-                        scheduled = s.scheduled,
-                        nowMillis = System.currentTimeMillis(),
-                        autonomy = s.autonomy,
-                        conversationContext = conversationContext(convId, excludeLastUserText = request),
-                    )
-                    val gen = ai.generate(prompt)
-                    if (gen.isFailure) {
-                        val err = gen.exceptionOrNull()
-                        finalReply = if (history.isEmpty()) {
-                            "Gemini Nano 응답에 실패했어요: ${err?.message ?: "알 수 없는 오류"}"
-                        } else {
-                            "도구 실행까지만 완료했어요.\n$lastActionResult"
-                        }
-                        break
-                    }
-                    val raw = gen.getOrThrow()
-                    val step = AiPlanner.parseStepResponse(raw)
-                    if (step.error != null) {
-                        // Invalid tool call → feed the error back and let the model retry.
-                        history.add(StepExchange("(잘못된 도구 호출)", "${step.error}. 허용된 도구 목록에서 골라 다시 호출하라."))
-                        continue
-                    }
-                    if (step.final || step.action == null) {
-                        finalReply = step.reply.ifBlank { "완료했습니다." }
-                        break
-                    }
-                    // Deterministic delay safety for every power command.
-                    val decision = AiPlanner.applyDelaySafetyToAction(step.action, request)
-                    if (decision.clarification != null || decision.action == null) {
-                        finalReply = decision.clarification ?: "실행할 동작을 확인하지 못했어요."
-                        break
-                    }
-                    val action = decision.action
-                    val idx = liveSteps.size + 1
-                    val delayNote = if (action.isPowerCommand() && (action.delaySec ?: 0L) > 0L) " · ${DelayParser.formatDuration(action.delaySec ?: 0L)} 뒤" else ""
-                    liveSteps.add(StepLog(idx, action.label + delayNote, action.argsSummary(), "running"))
-                    pushSteps(liveSteps)
-
-                    if (AiPlanner.requiresConfirmation(action, _ui.value.autonomy)) {
-                        liveSteps[idx - 1] = liveSteps[idx - 1].copy(status = "awaiting")
-                        pushSteps(liveSteps)
-                        _ui.update { it.copy(pendingAction = action) }
-                        val approved = awaitConfirmation()
-                        _ui.update { it.copy(pendingAction = null) }
-                        if (!approved) {
-                            liveSteps[idx - 1] = liveSteps[idx - 1].copy(status = "cancelled", output = "사용자가 취소함")
-                            pushSteps(liveSteps)
-                            finalReply = "요청을 취소했어요."
-                            break
-                        }
-                        liveSteps[idx - 1] = liveSteps[idx - 1].copy(status = "running")
-                        pushSteps(liveSteps)
-                    }
-
-                    val outcome = executeAction(action)
-                    liveSteps[idx - 1] = liveSteps[idx - 1].copy(
-                        status = if (outcome.ok) "ok" else "error",
-                        output = outcome.display.take(300),
-                    )
-                    pushSteps(liveSteps)
-                    history.add(StepExchange(toolLine(action), outcome.forModel))
-                    lastActionResult = outcome.display
-                }
-                if (finalReply == null && !cancelled) {
-                    finalReply = if (lastActionResult.isNotBlank()) "최대 ${6}단계까지 진행했어요. 마지막 결과:\n$lastActionResult"
-                    else "요청을 처리하지 못했어요. 다르게 말해 줄래요?"
-                }
-            } catch (e: CancellationException) {
-                cancelled = true
-                throw e
-            } finally {
-                withContext(NonCancellable) {
-                    if (cancelled) {
-                        for (i in liveSteps.indices) {
-                            if (liveSteps[i].status == "running" || liveSteps[i].status == "awaiting") {
-                                liveSteps[i] = liveSteps[i].copy(status = "cancelled", output = "중지됨")
-                            }
-                        }
-                        if (finalReply == null) finalReply = "작업을 중지했어요."
-                    }
-                    val replyText = finalReply ?: "완료했습니다."
-                    appendTurn(convId, ChatTurn(id = nextTurnId(), role = "assistant", text = replyText, steps = liveSteps.toList()))
-                    lastRunSummary = buildString {
-                        append("요청: ${request.take(80)} → ")
-                        append(if (liveSteps.isEmpty()) "도구 없음(일반 대화)" else liveSteps.joinToString(", ") { "${it.label}(${it.status})" })
-                    }
-                    _ui.update { it.copy(aiBusy = false, aiRunningSteps = emptyList(), pendingAction = null) }
-                    saveConversations()
-                    val conv = _ui.value.conversations.firstOrNull { it.id == convId }
-                    if (conv != null && !conv.titleGenerated) {
-                        launchTitleGeneration(convId, request, replyText)
-                    }
-                    scheduleSuggestions("run_complete", force = false)
-                    aiJob = null
-                }
-            }
+    /**
+     * Fits the agent prompt inside AICore's token budget (`getTokenLimit()`, typically
+     * ~4,000 tokens including output). Short prompts skip the token-count round trip.
+     */
+    private suspend fun buildBudgetedStepPrompt(
+        userRequest: String,
+        history: List<StepExchange>,
+        telemetry: Telemetry?,
+        scheduled: List<ScheduledActionInfo>,
+        nowMillis: Long,
+        autonomy: AutonomyMode,
+        conversationContext: String,
+    ): String {
+        fun prompt(compact: Boolean) = AiPlanner.buildStepPrompt(
+            userRequest = userRequest,
+            history = history,
+            telemetry = telemetry,
+            scheduled = scheduled,
+            nowMillis = nowMillis,
+            autonomy = autonomy,
+            conversationContext = conversationContext,
+            compact = compact,
+        )
+        var text = prompt(false)
+        if (text.length <= SAFE_PROMPT_CHARS) return text
+        if (!tokenLimitLoaded) {
+            tokenLimitLoaded = true
+            tokenLimitValue = ai.tokenLimit()
         }
+        val limit = tokenLimitValue ?: return text
+        val reserve = 512
+        val tokens = ai.countTokens(text)
+        if (tokens != null && tokens + reserve <= limit) return text
+        text = prompt(true)
+        val compactTokens = ai.countTokens(text)
+        if (compactTokens != null && compactTokens + reserve > limit) {
+            // Hard squeeze: drop conversation/history/examples and trim the request.
+            text = AiPlanner.buildStepPrompt(
+                userRequest = userRequest.take(300),
+                history = emptyList(),
+                telemetry = telemetry,
+                scheduled = emptyList(),
+                nowMillis = nowMillis,
+                autonomy = autonomy,
+                conversationContext = "",
+                compact = true,
+            )
+        }
+        return text
     }
 
     private fun pushSteps(steps: List<StepLog>) {
@@ -1109,6 +1293,11 @@ class PcRemoteViewModel(app: Application) : AndroidViewModel(app) {
             "proc.list" -> "${data.optInt("count", 0)}개 프로세스"
             "fs.write" -> "${data.optInt("bytes", 0)} bytes 저장"
             "fs.edit" -> "${data.optInt("replacements", 0)}곳 수정"
+            "volume.set", "volume.step", "volume.mute", "volume.mute_toggle" -> {
+                val level = data.optInt("level", -1)
+                if (level >= 0) "볼륨 $level%" + (if (data.optBoolean("muted", false)) " (음소거)" else "") else "완료"
+            }
+            "media.play_pause", "media.prev", "media.next" -> "완료"
             "screen.capture" -> "${data.optInt("width", 0)}×${data.optInt("height", 0)} JPEG ${data.optInt("bytes", 0)} bytes"
             "update.check" -> if (data.optBoolean("available", false)) "새 버전 v${data.optString("latest")}" else "최신 버전"
             else -> data.toString().take(160)

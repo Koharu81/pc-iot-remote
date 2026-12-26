@@ -1,4 +1,4 @@
-# PC IoT Remote v3.0.0
+# PC IoT Remote v3.1.0
 
 추가 하드웨어 없이 **Rust 단일 바이너리 PC 서버 + 폰(Android 앱 / PWA)** 로 PC 상태 확인·전원 예약·원격 화면·마우스/키보드·셸/파일 제어·온디바이스 AI 비서·알림 요약·QR 페어링·자동 업데이트까지 하는 로컬 WebSocket 리모컨.
 
@@ -32,7 +32,7 @@ pc-iot-remote/
    - **뷰어별 독립 스트림 설정**: 각 연결이 자기 `ScreenConfig` 를 가지며(`fps` 1~15, `quality` 10~95, `scale` 0.25~1.0, `monitor` 0~15 로 클램프), 같은 설정끼리 묶어 캡처합니다. 한 뷰어가 탭을 나가거나 화면 설정을 바꿔도 다른 뷰어의 스트림은 끊기거나 바뀌지 않습니다. `screen_error` 는 보고 있는 뷰어에게만 전달됩니다.
 3. **지연 전원 버그 수정** — `power.restart/shutdown/sleep/lock` 에 `delay_sec`(0~31,536,000초) 지원. Windows 재시작·종료는 `shutdown /r|/s /t <delay_sec>` 를 그대로 넘기고 예약 메타데이터를 추적해 텔레메트리·`power.status`·`scheduled_action` 이벤트로 카운트다운을 표시. `power.cancel` 은 내부 타이머(절전·잠금)와 Windows `shutdown /a` 를 모두 취소.
 4. **최대 PC 제어 범위** — `shell.exec`, `fs.list/read/write/edit/mkdir/move/delete`, `proc.list/kill`, `app.launch`, `url.open`, `screen.capture`, `mouse.*`, `key.*`.
-5. **QR 코드 로그인** — 시작 시 터미널에 `pcremote://pair?host=<LAN_IP>&port=<PORT>&pin=<PIN>&ver=3.0.0` QR 출력(+ 평문 주소·PIN 병기). Android 앱의 **QR 촬영**(CameraX + ML Kit Barcode Scanning)으로 주소/PIN 자동 입력·자동 연결. 브라우저 PWA 는 `?pair=<pcremote://...>` 또는 `?pin=123456` URL 지원.
+5. **QR 코드 로그인** — 시작 시 터미널에 `pcremote://pair?host=<LAN_IP>&port=<PORT>&pin=<PIN>&ver=3.1.0` QR 출력(+ 평문 주소·PIN 병기). Android 앱의 **QR 촬영**(CameraX + ML Kit Barcode Scanning)으로 주소/PIN 자동 입력·자동 연결. 브라우저 PWA 는 `?pair=<pcremote://...>` 또는 `?pin=123456` URL 지원.
 6. **자동 업데이트(PC + 앱)** — GitHub Releases 의 최신 릴리스(`pc-iot-remote.exe` / `pc-iot-remote.apk` / 선택 `SHA256SUMS.txt`)를 확인·다운로드·SHA-256 검증.
    - PC: `app.version` / `update.check` / `update.apply` 명령 + `--check-update` / `--update` / `--update-repo <owner/repo>` 플래그. Windows 는 실행 중 exe 를 `pc-iot-remote.exe.old` 로 옮기고 새 exe 를 배치한 뒤 새 프로세스를 띄우고 정상 종료(다음 시작 때 `.old` 정리).
    - 앱: 설정 탭 **업데이트** 카드(현재 버전, 저장소, 업데이트 확인, 변경 사항, 다운로드 및 설치 + 진행률, SHA-256 검증, `FileProvider` + `REQUEST_INSTALL_PACKAGES` 로 설치 화면). 앱 시작 시 6시간에 한 번 조용히 확인.
@@ -48,7 +48,7 @@ pc-iot-remote/
 ```
 Listening on http://0.0.0.0:8765/
 ========================================================
-  PC IoT Remote 3.0.0
+  PC IoT Remote 3.1.0
   PC: DESKTOP-XXXX  (Windows 11 ...)
 ========================================================
   폰에서 아래 주소를 여세요 (PC와 같은 Wi-Fi/LAN):
@@ -59,7 +59,7 @@ Listening on http://0.0.0.0:8765/
   자동 업데이트 저장소: Koharu81/pc-iot-remote
 
   QR — Android 앱의 [QR 촬영]으로 스캔하면 주소·PIN이 자동 입력됩니다:
-  pcremote://pair?host=192.168.0.12&port=8765&pin=482913&ver=3.0.0
+  pcremote://pair?host=192.168.0.12&port=8765&pin=482913&ver=3.1.0
   █▀▀▀▀▀█ ... (ANSI QR)
   (브라우저 PWA 로그인용: http://192.168.0.12:8765/?pair=pcremote%3A%2F%2Fpair%3F...)
 ```
@@ -175,12 +175,13 @@ cargo test --locked
 폰 Chrome에서 `http://<PC IP>:8765/` → PIN 입력(또는 `http://<PC IP>:8765/?pair=<pcremote://...>` 링크/QR) → "홈 화면에 추가". 라이트/다크 자동, 자동 재연결.
 - v1 기능(텔레메트리, 볼륨, 미디어, 전원, 클립보드) + **전원 지연 선택(즉시/30초/5분/30분/1시간/3시간)** + **예약 카운트다운** + **원격 화면**(바이너리 프레임, 터치패드/직접 터치, 왼쪽·오른쪽 클릭, 텍스트 입력/키 버튼, 모니터·화질·크기·FPS 선택, FPS 표시).
 
-### 방법 B — Android 네이티브 앱 (`android/`, 패키지 `live.koharu.pcremote`, v3.0.0)
+### 방법 B — Android 네이티브 앱 (`android/`, 패키지 `live.koharu.pcremote`, v3.1.0)
 
-- Kotlin 2.1.20 + Jetpack Compose, `minSdk 26`, `targetSdk 35`, `versionCode 3` / `versionName 3.0.0`. `pc-iot-remote.apk` 를 폰에 복사하거나 `adb install pc-iot-remote.apk` (v3 서명 키는 공개 저장소에 포함되지 않습니다 — 아래 서명 항목 참고).
+- Kotlin 2.1.20 + Jetpack Compose, `minSdk 26`, `targetSdk 35`, `versionCode 4` / `versionName 3.1.0`. `pc-iot-remote.apk` 를 폰에 복사하거나 `adb install pc-iot-remote.apk` (v3 서명 키는 공개 저장소에 포함되지 않습니다 — 아래 서명 항목 참고).
 - **연결 화면**: PC 주소/PIN 직접 입력 또는 **[QR 촬영으로 자동 연결]** (CameraX + ML Kit Barcode Scanning, 카메라 권한 거부 시 안내·재요청). `pcremote://pair?...` 와 `http://ip:port/?pin=...` 모두 인식. 성공 시 저장 후 즉시 연결.
 - **리모컨 탭**: v1 기능 + 전원 지연 칩(즉시/30초/5분/30분/1시간/3시간) + 확인 다이얼로그에 정확한 지연(`3시간 (10,800초) 뒤 · HH:mm:ss 예정`) + **예약된 전원 작업 카드**(남은 시간 카운트다운, 예약 취소).
 - **화면 탭**: 원격 화면 캔버스.
+  - **전체 화면 모드(v3.1.0)**: 미리보기 화면을 탭하면(또는 카드의 `전체 화면` 버튼) 앱 헤더·탭바와 Android 상태/내비게이션 바를 숨긴 몰입형 전체 화면으로 열립니다. `WindowInsetsControllerCompat` + `BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE`, 나올 때 `DisposableEffect` 로 시스템 바 복원, Android 뒤로 가기·`✕ 닫기` 로 종료. 전체 화면 안에서 터치패드/직접 터치 전환, 왼쪽/오른쪽 클릭, 키보드 패널(텍스트·키 버튼), `가로/세로 화면` 회전, `−/+/1:1` 확대·이동, 핀치 줌·팬이 모두 동작합니다.
   - **터치패드 모드**: 드래그=커서 상대 이동, 탭=왼쪽 클릭, 두 손가락 탭=오른쪽 클릭, 두 손가락 드래그=스크롤, 길게 눌러 드래그=왼쪽 버튼 누른 채 이동.
   - **직접 터치 모드**: 화면의 원하는 좌표를 탭하면 그 위치로 이동+클릭(현재 배율/이동 변환 반영, **선택한 모니터의 origin_x/origin_y·monitor_width/height·virtual_desktop 으로 가상 데스크톱 좌표를 계산**해 멀티모니터에서도 정확), 두 손가락 핀치=확대/축소(1~6배)+이동, 한 손가락 드래그=화면 이동. `−/+/1:1` 버튼은 두 모드 공용.
   - 툴바: 왼쪽/오른쪽 클릭, 키보드 텍스트 입력(한글 가능)+Enter/⌫/Tab/Esc/Win/Ctrl+C/Ctrl+V/Alt+Tab/↑↓←→, 모니터 선택(2대 이상), 화질 Q30/50/70/85, 크기 50/75/100%, FPS 2/5/8/12/15, FPS·해상도 표시.
@@ -188,12 +189,14 @@ cargo test --locked
 - **AI 탭 — 온디바이스 Gemini Nano 비서 (에이전트 루프 + 일반 대화 + 대화 목록 + 알림 요약)**:
   - 의존성 `com.google.mlkit:genai-prompt:1.0.0` (AICore). 상태 `AVAILABLE/DOWNLOADABLE/DOWNLOADING/UNAVAILABLE` + 모델 다운로드 진행률 + `warmup()`.
   - **일반 대화 + PC 도구 호출 통합 루프(최대 6단계)**: 요청마다 JSON 한 단계씩(`{"thought":...,"action":{...}}` 또는 `{"final":true,"reply":...}`) 출력. 일반 질문·코딩 Q&A·번역·글쓰기·잡담은 도구 없이 자연스러운 한국어로 답하고, PC 조작이 필요할 때만 도구 호출. 실행 기록을 다음 단계 컨텍스트로 넣어 `fs.read → fs.edit → shell.exec(테스트)` 같은 연쇄 작업 수행. 단계별 카드(실행 중/완료/실패/확인 대기/취소)와 **중지** 버튼.
+  - **v3.1.0 Nano 프롬프트·파서 개선**: 시스템 프롬프트를 ~2 KB 이내의 압축 도구 목록 + 짧은 few-shot 예시로 축소하고, `getTokenLimit()`/`countTokens()` 로 한도(~4,000토큰)를 확인해 넘치면 `compact` 프롬프트로 자동 축약합니다. `parseStepResponse` 는 코드펜스·전후 설명·작은따옴표·후행 쉼표·잘린 JSON·`answer/message/text` 키 변형을 관대하게 파싱하고, **자연어 한국어 응답은 절대 버리지 않고 그대로 답변으로 표시**합니다. 파싱/모델 오류 시 말풍선 아래 **`원본 응답 보기`** 토글로 원문·finish reason·토큰 수·오류 코드를 확인할 수 있습니다.
+  - **결정적 로컬 명령 라우터(v3.1.0)**: `볼륨 30`, `소리 키워/줄여`, `음소거/풀어`, `재생/일시정지/다음곡/이전곡`, `3시간 뒤 재시작`·`30분 후 종료`·`잠금`·`절전`·`예약 취소`(DelayParser), `상태 요약`/`CPU`/`GPU`/`메모리`, `카톡/디코 알림 요약` 같은 명백한 요청은 Gemini Nano 호출 없이(또는 짧은 전용 알림 요약 프롬프트로) 결정적으로 처리합니다. Nano가 오프라인·실패·비정상 JSON을 반환해도 이 경로로 동작합니다.
   - **지연 전원 안전 파서**: 모델의 `delay_sec` 를 결정적 한국어 파서(`3시간`, `1시간 30분`, `1시간반`, `2시간30분`, `30초`, `한 시간 반`, `두 시간`, `열두 시간`, `반 시간`, `하루/이틀/사흘`, `2주`, `뒤/후/있다/지나서` …)로 항상 교차 검증해 덮어쓰고, 모호하거나("잠깐 뒤", "몇 분 후", "내일", "아침 8시", "한 달", "삼십 분", "1.5시간") 계산 불가한 양(오버플로 포함)이면 즉시 실행하지 않고 되묻습니다. 명시적인 0(`0초 뒤`)만 즉시(0초) 예약으로 처리합니다. 확인 카드/다이얼로그에 동작·정확한 지연(`3시간 (10,800초)`), 예정 시각(`HH:mm:ss 예정`) 표시.
   - **자율성 모드**: `안전(기본)` — 읽기/조회/볼륨/미디어/클립보드/마우스·키보드/알림 자동, 전원·파일 쓰기/수정·셸·앱 실행·삭제·프로세스 종료 확인. `개발자 자동` — 쓰기/수정/셸/실행 자동, 전원·삭제·프로세스 종료만 확인.
   - **대화 목록(스레드)** — 로컬 JSON 파일(`filesDir/conversations.json`)에만 저장(외부 전송 없음, 최근 30개·스레드당 200턴·단계 출력 600자 상한). AI 탭 헤더의 **대화 목록 / 새 대화** 버튼, 목록 시트에 제목·메시지 수·마지막 시각·삭제. 첫 응답이 끝나면 Gemini Nano로 **16자 이내 한국어 제목**을 자동 요약(따옴표·구두점·라벨 제거, 실패/미지원 시 첫 질문 앞 16자 폴백).
   - **동적 추천 질문 칩** — 입력창 위 칩을 상황(텔레메트리·예약 전원·최근 명령/결과·시간대 아침/낮/저녁/밤/새벽·알림 수)에 맞춰 Gemini Nano가 JSON 배열(최대 4개, 각 20자)로 생성. 갱신 트리거는 AI 탭 진입·명령 완료·큰 상태 변화(쿨다운 90초)·`추천 새로고침` 버튼(2초)이며 미지원/실패 시 스마트 로컬 폴백(`음소거 풀어줘`, `프로세스 상위 목록 보여줘`, `전원 예약 취소해줘`, `방금 온 알림 정리해줘` 등).
   - **기기 알림 수집·요약 (`NotificationListenerService`)** — `RemoteNotificationListener` 가 게시된 알림을 **기기 메모리 링버퍼 최대 150건**에만 보관(그룹 요약·진행 중·포그라운드 알림 제외, 30초 내 동일 내용 병합). 외부 전송 없음, `알림 기록 지우기` 버튼 제공. AI 탭·설정 탭의 **알림 접근 권한 켜기** 버튼이 `ACTION_NOTIFICATION_LISTENER_SETTINGS` 를 엽니다. 로컬 도구 `notifications.list`/`notifications.summarize` 로 앱 별칭(`카톡/카카오톡→com.kakao.talk`, `디코/디스코드→com.discord`, `인스타→com.instagram.android`, `문자/메시지→메시징 앱`, `메일/지메일→Gmail 등`, `유튜브→com.google.android.youtube`, `텔레그램/밴드/네이버/토스/쿠팡/스팀`) 또는 앱 라벨 부분 일치로 필터링한 알림을 컨텍스트로 넣어 Gemini Nano가 요약(미지원 시 깔끔한 최근 목록 반환).
-- **설정 탭**: 업데이트 카드(현재 `v3.0.0`, 저장소, 확인, 변경 사항, 다운로드 및 설치 + 진행률, `알 수 없는 앱 설치` 권한 안내), 알림 접근 카드, 정보(앱/서버 버전·OS·주소).
+- **설정 탭**: 업데이트 카드(현재 `v3.1.0`, 저장소, 확인, 변경 사항, 다운로드 및 설치 + 진행률, `알 수 없는 앱 설치` 권한 안내), 알림 접근 카드, 정보(앱/서버 버전·OS·주소).
 
 #### Android 빌드
 
@@ -224,7 +227,7 @@ cd android
 6. **R8 적용 릴리스 APK** — R8 빌드·서명 검증은 완료했지만 실기기에서 ML Kit GenAI(모델 다운로드·생성)·Barcode·CameraX 가 축소 빌드에서도 정상 동작하는지(리플렉션 크래시가 나면 `proguard-rules.pro` 에 해당 클래스 keep 추가).
 7. **알림 접근(NotificationListenerService)** — 권한 켜기 후 카톡/디코 알림이 실제로 링버퍼에 잡히는지(Android 13+ 에서 "제한된 설정" 안내가 나오면 허용 필요), 잠금 화면 알림의 민감 정보 노출 여부.
 8. **Gemini Nano 에이전트 루프 품질** — 6단계 도구 연쇄가 실제 모델에서 잘 동작하는지, 일반 대화와 도구 호출 분기, 제목 요약·추천 칩 JSON 준수율(실패 시 로컬 폴백 동작).
-9. **자동 업데이트 저장소** — 기본 `Koharu81/pc-iot-remote` 는 공개이며 `v3.0.0` 릴리스(`pc-iot-remote.exe`, `pc-iot-remote.apk`, `SHA256SUMS.txt`)가 게시되어 있습니다. `--check-update` 로 API 응답 파싱을 확인했지만, Windows 에서의 실제 `update.apply`(exe 자기 교체)와 앱의 설정 탭 업데이트 다운로드·설치는 실기기에서 확인이 필요합니다.
+9. **자동 업데이트 저장소** — 기본 `Koharu81/pc-iot-remote` 는 공개이며 `v3.1.0` 릴리스(`pc-iot-remote.exe`, `pc-iot-remote.apk`, `SHA256SUMS.txt`)가 게시되어 있습니다. `--check-update` 로 API 응답 파싱을 확인했지만, Windows 에서의 실제 `update.apply`(exe 자기 교체)와 앱의 설정 탭 업데이트 다운로드·설치는 실기기에서 확인이 필요합니다.
 10. **`알 수 없는 앱 설치` 권한** — 설정으로 이동해 허용 후 설치 화면(FileProvider URI)이 정상적으로 뜨는지.
 11. **최초 실행 시 Windows 방화벽 허용**과 폰·PC 같은 Wi‑Fi(LAN) 여부.
 
@@ -234,6 +237,14 @@ cd android
 - 안드로이드 앱은 `aapt2`/R8 산출물에 ARM ABI 만 포함(에뮬레이터 x86 은 릴리스 APK 에서 미지원).
 - 업데이트 확인은 GitHub API 비인증 요청(시간당 60회 한도) — 앱은 6시간에 한 번 자동 확인.
 - 서로 다른 스트림 설정의 뷰어가 동시에 여러 명이면 설정 그룹별로 순차 캡처하므로 각 그룹의 실효 FPS 가 낮아질 수 있습니다(일반적 폰 1대 사용에서는 영향 없음).
+
+### v3.1.0 변경 사항 (실기기 피드백)
+
+- **AI가 요청을 이해하지 못하는 문제 수정**: v3.0.0 에이전트 프롬프트(~5–6 KB, 도구 목록 전체 산문 + 10개 규칙 + 긴 대화/도구 기록)가 Gemini Nano 의 ~4,000토큰 컨텍스트에 비해 크고 복잡해 모델이 "요청을 이해하지 못했습니다"로 답하거나 JSON 이 아닌/깨진 출력을 내던 문제를 압축 프롬프트(도구 목록 한 줄씩 + 예시 4개, ≤2 KB) + `getTokenLimit()`/`countTokens()` 예산 점검으로 고쳤습니다. 제목 요약이 잘 되던 이유(짧은 플레인 프롬프트)와 같은 형태로 맞췄습니다.
+- **모델 출력을 절대 버리지 않음**: 자연어 한국어 응답은 그대로 답변으로 표시하고, 코드펜스·전후 설명·작은따옴표·후행 쉼표·잘린 JSON·`answer/message/text` 키 변형·`tool_call/arguments` 형태·`volume_unmute` 같은 cmd 별칭도 관대하게 파싱합니다. `parseStepResponse` 의 `요청을 이해하지 못했어.` 대체 문구 제거.
+- **결정적 로컬 명령 라우터**: 볼륨/음소거, 미디어, 전원+DelayParser, 상태 요약, 알림 요약을 모델 없이도 처리(모델 실패·오프라인 시 안전망). 알림 요약은 짧은 전용 프롬프트로 Nano 에 요청하고 실패 시 목록 폴백.
+- **원본 응답 보기**: 파싱/모델 오류 말풍선에 접이식 `원본 응답 보기`(원문·finish reason·토큰 수·오류 코드) 추가, 대화 JSON 에 저장(`diagnostics`, 2,000자 상한).
+- **화면 전체 화면 모드**: 화면 탭 미리보기를 탭하면 앱 헤더·탭바·Android 상태/내비 바를 숨긴 몰입형 전체 화면으로 열림. 터치패드/직접 터치, 좌/우 클릭, 키보드 패널, 가로/세로 회전, 확대/이동, `✕ 닫기`·뒤로 가기 종료, 나가면 시스템 바 복원.
 
 ### v3.0.0 변경 사항 (버그 수정)
 

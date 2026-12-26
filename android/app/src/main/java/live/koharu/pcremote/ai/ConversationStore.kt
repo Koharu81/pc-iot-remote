@@ -14,13 +14,14 @@ data class StepLog(
     val output: String = "",
 )
 
-/** One chat message. role = "user" | "assistant" */
+/** One chat message. role = "user" | "assistant". diagnostics = raw model output / error for the collapsible "원본 응답 보기" toggle. */
 data class ChatTurn(
     val id: Long,
     val role: String,
     val text: String,
     val steps: List<StepLog> = emptyList(),
     val ts: Long = System.currentTimeMillis(),
+    val diagnostics: String? = null,
 )
 
 /** One AI conversation thread. */
@@ -65,6 +66,7 @@ class ConversationStore(private val file: File) {
         const val MAX_CONVERSATIONS = 30
         const val MAX_STORED_TURNS = 200
         private const val MAX_STEP_OUTPUT = 600
+        const val MAX_DIAGNOSTICS = 2000
 
         fun newId(): String = UUID.randomUUID().toString().take(12)
 
@@ -135,6 +137,7 @@ class ConversationStore(private val file: File) {
                         .put("role", t.role)
                         .put("text", safeTake(t.text, 8000))
                         .put("ts", t.ts)
+                    t.diagnostics?.takeIf { it.isNotBlank() }?.let { tj.put("diagnostics", safeTake(it, MAX_DIAGNOSTICS)) }
                     val steps = JSONArray()
                     for (s in t.steps) {
                         steps.put(
@@ -190,6 +193,7 @@ class ConversationStore(private val file: File) {
                                 text = tj.optString("text", ""),
                                 steps = steps,
                                 ts = tj.optLong("ts", System.currentTimeMillis()),
+                                diagnostics = tj.optString("diagnostics", "").takeIf { it.isNotBlank() },
                             )
                         )
                     }

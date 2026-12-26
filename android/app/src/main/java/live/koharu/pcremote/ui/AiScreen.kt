@@ -48,6 +48,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
@@ -368,6 +369,7 @@ private fun UserBubble(text: String) {
 
 @Composable
 private fun AssistantBlock(turn: ChatTurn) {
+    var showRaw by remember(turn.id) { mutableStateOf(false) }
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         if (turn.steps.isNotEmpty()) {
             SectionCard(title = "실행 단계") {
@@ -376,6 +378,36 @@ private fun AssistantBlock(turn: ChatTurn) {
         }
         SectionCard {
             Text(turn.text, style = MaterialTheme.typography.bodyMedium)
+        }
+        if (!turn.diagnostics.isNullOrBlank()) {
+            Column(modifier = Modifier.padding(horizontal = 4.dp)) {
+                TextButton(
+                    onClick = { showRaw = !showRaw },
+                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
+                ) {
+                    Text(
+                        text = if (showRaw) "원본 응답 숨기기" else "원본 응답 보기",
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                if (showRaw) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = turn.diagnostics ?: "",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(8.dp),
+                        )
+                    }
+                }
+            }
         }
     }
 }

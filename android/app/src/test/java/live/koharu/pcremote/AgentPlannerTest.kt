@@ -319,4 +319,152 @@ class AgentPlannerTest {
         assertTrue(text.contains("720시간")) // 2592000 s = 720 h (not clamped to Int.MAX seconds)
         assertTrue(text.contains("재시작 예약"))
     }
+
+    // ------------------------------------------------------------ v3.1.0 Nano prompt & tolerant parsing
+
+    @Test
+    fun compactStepPromptStaysSmallEvenWithHistory() {
+        val sched = listOf(ScheduledActionInfo("1-1", "restart", 10800, 1_800_000_000.0, 1000))
+        val prompt = AiPlanner.buildStepPrompt(
+            userRequest = "카톡 알림 요약해줘",
+            history = emptyList(),
+            telemetry = telemetry(),
+            scheduled = sched,
+            nowMillis = 1_799_990_000_000,
+            autonomy = AutonomyMode.SAFE,
+            conversationContext = "[사용자] 안녕\n[AI] 안녕하세요!",
+        )
+        // The old v3.0.0 prompt was ~5–6 KB (≈3k tokens) and blew Nano's ~4k window.
+        assertTrue("compact prompt too long: ${prompt.length}", prompt.length < 2500)
+        assertTrue(prompt.contains("delay_sec"))
+        assertTrue(prompt.contains("notifications.summarize"))
+        assertTrue(prompt.contains("3시간 뒤 재시작")) // few-shot example
+
+        val compact = AiPlanner.buildStepPrompt(
+            userRequest = "카톡 알림 요약해줘",
+            history = listOf(StepExchange("fs.list", "x".repeat(2000))),
+            telemetry = telemetry(),
+            scheduled = sched,
+            nowMillis = 1_799_990_000_000,
+            autonomy = AutonomyMode.SAFE,
+            conversationContext = "[사용자] 안녕\n[AI] 안녕하세요!",
+            compact = true,
+        )
+        assertTrue(compact.length < prompt.length)
+        assertTrue(compact.length < 1800)
+
+        // History is capped to the last 3 entries × 600 chars even without compact mode.
+        val history = (1..5).map { StepExchange("fs.list", "x".repeat(2000)) }
+        val withHistory = AiPlanner.buildStepPrompt(
+            userRequest = "계속",
+            history = history,
+            telemetry = telemetry(),
+            scheduled = emptyList(),
+            nowMillis = 1_799_990_000_000,
+            autonomy = AutonomyMode.SAFE,
+            conversationContext = "",
+        )
+        assertTrue("history prompt too long: ${withHistory.length}", withHistory.length < 4800)
+    }
+
+    @Test
+    fun plainKoreanAnswerIsPreservedNeverReplacedByFallbackMessage() {
+        val raw = "요청을 이해하지 못했습니다. 어떤 PC 작업을 원하시나요?"
+        val step = AiPlanner.parseStepResponse(raw)
+        assertTrue(step.final)
+        assertNull(step.action)
+        assertNull(step.error)
+        assertEquals(raw, step.reply)
+    }
+
+    @Test
+    fun nanoJsonAnswerKeyVariantsTrailingCommaAndWrappedProse() {
+        val answerKey = AiPlanner.parseStepResponse("""{"answer":"번역하면 '오늘 날씨가 좋네요'입니다."}""")
+        assertTrue(answerKey.final)
+        assertEquals("번역하면 '오늘 날씨가 좋네요'입니다.", answerKey.reply)
+
+        val trailingComma = AiPlanner.parseStepResponse("""{"final":true,"reply":"안녕하세요",}""")
+        assertTrue(trailingComma.final)
+        assertEquals("안녕하세요", trailingComma.reply)
+
+        val wrapped = AiPlanner.parseStepResponse(
+            "물론입니다!\n```json\n{\"final\":true,\"reply\":\"네, 알겠습니다.\"}\n```\n도움이 되었길 바랍니다."
+        )
+        assertTrue(wrapped.final)
+        assertEquals("네, 알겠습니다.", wrapped.reply)
+
+        val messageKey = AiPlanner.parseStepResponse("""{"message":"메시지 키 응답"}""")
+        assertTrue(messageKey.final)
+        assertEquals("메시지 키 응답", messageKey.reply)
+
+        val textKey = AiPlanner.parseStepResponse("""{"text":"text 키 응답"}""")
+        assertTrue(textKey.final)
+        assertEquals("text 키 응답", textKey.reply)
+
+        val stringBool = AiPlanner.parseStepResponse("""여기는 답: {"final":"true","reply":"문자열 불리언"} 끝""")
+        assertTrue(stringBool.final)
+        assertEquals("문자열 불리언", stringBool.reply)
+    }
+
+    @Test
+    fun nanoJsonToolCallQuirksAreTolerated() {
+        // single quotes + trailing commas
+        val singleQuote = AiPlanner.parseStepResponse("""{'action':{'cmd':'volume.set','value':30,},}""")
+        assertFalse(singleQuote.final)
+        assertEquals("volume.set", singleQuote.action!!.cmd)
+        assertEquals(30, singleQuote.action!!.args.getInt("value"))
+
+        // prose before/after the object + level/"45%" alias
+        val prose = AiPlanner.parseStepResponse("""볼륨을 바꿉니다: {"action":{"cmd":"volume.set","level":"45%"}} 이상입니다.""")
+        assertEquals("volume.set", prose.action!!.cmd)
+        assertEquals(45, prose.action!!.args.getInt("value"))
+
+        // action as a string + flat args
+        val stringAction = AiPlanner.parseStepResponse("""{"action":"volume.mute","value":true}""")
+        assertEquals("volume.mute", stringAction.action!!.cmd)
+        assertTrue(stringAction.action!!.args.getBoolean("value"))
+
+        // function-call shape
+        val toolCall = AiPlanner.parseStepResponse("""{"thought":"x","tool_call":{"name":"volume.set","arguments":{"value":22}}}""")
+        assertEquals("volume.set", toolCall.action!!.cmd)
+        assertEquals(22, toolCall.action!!.args.getInt("value"))
+
+        // cmd aliases
+        val unmute = AiPlanner.parseStepResponse("""{"action":{"cmd":"volume.unmute"}}""")
+        assertEquals("volume.mute", unmute.action!!.cmd)
+        assertFalse(unmute.action!!.args.getBoolean("value"))
+
+        val up = AiPlanner.parseStepResponse("""{"action":{"cmd":"volume_up"}}""")
+        assertEquals("volume.step", up.action!!.cmd)
+        assertEquals(10, up.action!!.args.getInt("delta"))
+
+        // Korean delay string
+        val reboot = AiPlanner.parseStepResponse("""{"action":{"cmd":"power.reboot","delay":"3시간"}}""")
+        assertEquals("power.restart", reboot.action!!.cmd)
+        assertEquals(10800L, reboot.action!!.delaySec)
+
+        // mute with string "true"
+        val mute = AiPlanner.parseStepResponse("""{"cmd":"volume.mute","mute":"true"}""")
+        assertEquals("volume.mute", mute.action!!.cmd)
+        assertTrue(mute.action!!.args.getBoolean("value"))
+    }
+
+    @Test
+    fun truncatedJsonIsRepairedAndEmptyJsonReturnsError() {
+        val truncated = AiPlanner.parseStepResponse("""{"final":true,"reply":"안녕하세요, 오늘은""")
+        assertTrue(truncated.final)
+        assertEquals("안녕하세요, 오늘은", truncated.reply)
+
+        val empty = AiPlanner.parseStepResponse("""{"final":false}""")
+        assertNull(empty.action)
+        assertNotNull(empty.error)
+        assertTrue(empty.reply.isEmpty())
+    }
+
+    @Test
+    fun notificationSummaryPromptIsTiny() {
+        val prompt = AiPlanner.buildNotificationSummaryPrompt("- 카톡 김철수: 내일 봐요\n- 디코: 배포 완료")
+        assertTrue(prompt.length < 400)
+        assertTrue(prompt.contains("카톡 김철수"))
+    }
 }

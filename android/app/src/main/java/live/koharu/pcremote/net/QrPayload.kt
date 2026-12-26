@@ -14,7 +14,7 @@ data class PairPayload(
 
 /**
  * Parses pairing QR payloads produced by the PC server:
- *  - `pcremote://pair?host=192.168.0.12&port=8765&pin=482913&ver=3.0.0`
+ *  - `pcremote://pair?host=192.168.0.12&port=8765&pin=482913&ver=3.1.0`
  *  - `http://192.168.0.12:8765/?pin=482913` (or `?pair=<pcremote uri>`)
  * Pure Kotlin (no android.net.Uri) so it is unit-testable on the JVM.
  */

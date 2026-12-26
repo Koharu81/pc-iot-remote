@@ -219,6 +219,93 @@ object AiPlanner {
           (이 기기의 최근 알림 최대 150건 링버퍼. app은 "카톡","디코","인스타","문자","지메일","유튜브" 같은 별칭 또는 앱 이름)
     """.trimIndent()
 
+    // ------------------------------------------------------------------ compact Nano prompt
+
+    /**
+     * Tiny tool list that fits comfortably in Gemini Nano's token budget
+     * (~4,000 tokens total on AICore devices). The v3.0.0 step prompt sent the
+     * full prose command list + 10 verbose rules + long history, which pushed
+     * the input past/against Nano's context window and made the model answer
+     * "요청을 이해하지 못했습니다" or emit broken JSON.
+     */
+    private val COMPACT_TOOLS = """
+        volume.set{value:0-100} volume.step{delta} volume.mute{value:true|false} media.play_pause media.prev media.next
+        power.restart{delay_sec?} power.shutdown{delay_sec?} power.sleep{delay_sec?} power.lock{delay_sec?} power.cancel power.status
+        notifications.list{app?} notifications.summarize{app?}
+        fs.list{path?,depth?} fs.read{path,offset_line?,max_lines?} fs.write{path,content,create_dirs?} fs.edit{path,old_text,new_text,replace_all?} fs.mkdir{path} fs.move{src,dst} fs.delete{path,recursive?}
+        shell.exec{command,shell?,cwd?,timeout_sec?} proc.list{filter?,limit?} proc.kill{pid|name}
+        app.launch{target,args?} url.open{url} screen.capture{} mouse.move{x,y|dx,dy,monitor?} mouse.click{button,double?}
+        mouse.down|mouse.up{button} mouse.scroll{dy,dx?} key.type{text} key.press{combo} clipboard.set{text} update.check update.apply
+    """.trimIndent()
+
+    private val COMPACT_CORE_TOOLS = """
+        volume.set{value} volume.step{delta} volume.mute{value} media.play_pause media.prev media.next
+        power.restart{delay_sec?} power.shutdown{delay_sec?} power.sleep{delay_sec?} power.lock{delay_sec?} power.cancel power.status
+        notifications.list{app?} notifications.summarize{app?} fs.list{path?} fs.read{path} fs.edit{path,old_text,new_text} fs.write{path,content}
+        shell.exec{command} proc.list{filter?} proc.kill{pid|name} app.launch{target} url.open{url} screen.capture{}
+        mouse.move{x,y|dx,dy} mouse.click{button} mouse.scroll{dy} key.type{text} key.press{combo} clipboard.set{text}
+    """.trimIndent()
+
+    private val COMPACT_EXAMPLES = """
+        예시:
+        사용자: 안녕? → {"final":true,"reply":"안녕하세요! 무엇을 도와드릴까요?"}
+        사용자: 볼륨 30으로 해줘 → {"action":{"cmd":"volume.set","value":30}}
+        사용자: 3시간 뒤 재시작 → {"action":{"cmd":"power.restart","delay_sec":10800}}
+        사용자: 카톡 알림 요약해줘 → {"action":{"cmd":"notifications.summarize","app":"카톡"}}
+    """.trimIndent()
+
+    /** One-line PC state so the prompt stays tiny. */
+    fun compactTelemetry(t: Telemetry?): String {
+        if (t == null) return "PC에 연결되어 있지 않아 상태 정보가 없다."
+        val sb = StringBuilder()
+        sb.append(t.hostname.ifBlank { "PC" })
+        sb.append(" · CPU ").append(fmtPct(t.cpu.percent))
+        sb.append(" · RAM ").append(fmtPct(t.ram.percent)).append(" (").append(fmtBytes(t.ram.used)).append(" / ").append(fmtBytes(t.ram.total)).append(")")
+        sb.append(" · 디스크 ").append(fmtPct(t.disk.percent))
+        sb.append(" · 네트워크 ↓").append(fmtRate(t.net.downKbps)).append(" ↑").append(fmtRate(t.net.upKbps))
+        sb.append(" · 업타임 ").append(fmtUptime(t.uptime))
+        sb.append(" · GPU ")
+        val gpu = t.gpu
+        if (gpu != null) {
+            sb.append(gpu.name)
+            gpu.util?.let { sb.append(" ").append(it.roundToInt()).append("%") }
+            gpu.tempC?.let { sb.append(" ").append(it.roundToInt()).append("°C") }
+            if (gpu.memUsedMb != null && gpu.memTotalMb != null) {
+                sb.append(String.format(Locale.US, " VRAM %.1f/%.1fGB", gpu.memUsedMb / 1024.0, gpu.memTotalMb / 1024.0))
+            }
+        } else {
+            sb.append("정보 없음(").append(t.gpuError ?: "사유 없음").append(")")
+        }
+        t.volume?.let { sb.append(" · 볼륨 ").append(it.level).append("%").append(if (it.muted) "(음소거)" else "") }
+        return sb.toString()
+    }
+
+    /** Short scheduled-power line(s), e.g. "재시작 예약 · 남은 3시간 (18:00:00 예정, id=1-1)". */
+    fun compactScheduled(actions: List<ScheduledActionInfo>, nowMillis: Long = System.currentTimeMillis(), ultra: Boolean = false): String {
+        if (actions.isEmpty()) return "없음"
+        val nowSec = nowMillis / 1000.0
+        return actions.joinToString(" / ") { a ->
+            val remain = maxOf(0L, (a.executeAtUnix - nowSec).roundToLong())
+            val label = when (a.action) {
+                "restart" -> "재시작"
+                "shutdown" -> "종료"
+                "sleep" -> "절전"
+                "lock" -> "잠금"
+                else -> a.action
+            }
+            if (ultra) "$label 예약 ${DelayParser.formatDuration(remain)} 뒤"
+            else "$label 예약 · 남은 ${DelayParser.formatDuration(remain)} (${clockTime((a.executeAtUnix * 1000).toLong()).substring(11)} 예정, id=${a.id})"
+        }
+    }
+
+    /** Tiny dedicated prompt for notification summaries (same shape as the working title prompt). */
+    fun buildNotificationSummaryPrompt(notifications: String): String = """
+        다음은 폰에 온 알림 목록이다. 중요한 것 위주로 한국어 3~6줄로 핵심만 요약해라.
+        광고·잡음은 생략하고 번호·머리말·설명 없이 요약 내용만 출력하라.
+
+        ${notifications.take(1600)}
+    """.trimIndent()
+
     /** Single-shot prompt (legacy + general chat). */
     fun buildPrompt(userText: String, telemetry: Telemetry?): String =
         """
@@ -247,8 +334,12 @@ object AiPlanner {
         """.trimIndent()
 
     /**
-     * Multi-step agent prompt: one JSON step per call. General chat and tool calls
-     * live in the same conversation; only PC/device work becomes a tool call.
+     * Multi-step agent prompt: one tiny JSON step per call. General chat and tool
+     * calls live in the same conversation; only PC/device work becomes a tool call.
+     *
+     * Kept deliberately short (Gemini Nano has a ~4,000-token window shared with
+     * the output, and it follows a small prompt far better than a giant schema).
+     * [compact] drops examples and conversation context for a hard token squeeze.
      */
     fun buildStepPrompt(
         userRequest: String,
@@ -258,58 +349,52 @@ object AiPlanner {
         nowMillis: Long,
         autonomy: AutonomyMode,
         conversationContext: String,
+        compact: Boolean = false,
     ): String {
-        val autonomyRule = when (autonomy) {
-            AutonomyMode.SAFE -> "읽기·조회·볼륨·미디어·클립보드·마우스/키보드·알림은 자동 실행된다. 파일 쓰기/수정·셸·앱 실행·삭제·프로세스 종료·전원은 사용자 확인을 거친다."
-            AutonomyMode.DEVELOPER -> "파일 쓰기/수정·셸·앱 실행은 자동 실행된다. 전원·삭제·프로세스 종료만 사용자 확인을 거친다."
+        val autonomyRule = if (compact) {
+            if (autonomy == AutonomyMode.DEVELOPER) "모드: 개발자 자동 (쓰기·셸·실행 자동, 전원·삭제·종료만 확인)"
+            else "모드: 안전 (읽기·볼륨·미디어·알림 자동, 전원·쓰기·셸·삭제는 확인)"
+        } else {
+            when (autonomy) {
+                AutonomyMode.SAFE -> "자율성 모드: ${autonomy.label}. 일반 대화·질문·상태 설명은 도구 없이 최종 답변. 읽기·조회·볼륨·미디어·알림은 자동, 파일 쓰기·셸·실행·삭제·전원은 확인 후 실행."
+                AutonomyMode.DEVELOPER -> "자율성 모드: ${autonomy.label}. 일반 대화·질문·상태 설명은 도구 없이 최종 답변. 파일 쓰기·셸·실행은 자동, 전원·삭제·프로세스 종료만 확인 후 실행."
+            }
         }
-        val historyText = if (history.isEmpty()) "(없음)" else history.mapIndexed { i, ex ->
-            "${i + 1}. ${ex.tool} → ${ex.result.take(1200)}"
+        val maxHistory = if (compact) 1 else 3
+        val maxResult = if (compact) 320 else 600
+        val historyText = if (history.isEmpty()) "(없음)" else history.takeLast(maxHistory).mapIndexed { i, ex ->
+            "${i + 1}. ${ex.tool} → ${ex.result.take(maxResult)}"
         }.joinToString("\n")
-        val convo = conversationContext.trim().ifEmpty { "(없음)" }
+        val convoRaw = conversationContext.trim()
+        val convo = when {
+            compact -> "(생략)"
+            convoRaw.isEmpty() -> "(없음)"
+            else -> convoRaw.lines().takeLast(4).joinToString("\n") { it.take(120) }
+        }
+        val tools = if (compact) COMPACT_CORE_TOOLS else COMPACT_TOOLS
+        val examples = if (compact) "" else "\n$COMPACT_EXAMPLES\n"
+        val scheduledText = compactScheduled(scheduled, nowMillis, ultra = compact)
+        val request = if (compact) userRequest.take(600) else userRequest
         return """
-            너는 사용자의 Windows PC를 돕는 온디바이스 AI 비서다. 모든 답은 한국어로 한다.
+            너는 Windows PC 리모컨 AI다. 한국어로 답한다. 출력은 JSON 객체 하나만.
+            - 도구 호출: {"thought":"짧은 이유","action":{"cmd":"이름",...인자}}
+            - 최종 답변: {"final":true,"reply":"사용자에게 보여줄 한국어 답변"}
+            일반 대화·질문·요약·설명·코딩은 도구 없이 최종 답변으로 답한다. 도구는 한 단계에 하나, 결과는 [도구 실행 기록]으로 다시 온다.
+            $autonomyRule
 
-            [가장 중요한 원칙]
-            1. PC 조작·정보 조회가 필요 없는 일반 대화(질문, 상식, 코딩 Q&A, 번역, 글쓰기, 요약, 잡담, 조언)는 도구 없이 네 지식으로 자연스럽고 정확하게 답한다.
-            2. PC의 실제 상태·파일·프로그램·알림·화면 제어가 필요할 때만 허용된 도구를 한 단계에 하나씩 호출한다.
-            3. 출력은 반드시 JSON 객체 하나만. 설명 문장·코드펜스 금지.
-               - 도구 호출: {"thought":"짧은 이유","action":{"cmd":"fs.list","path":"C:\\"}}
-               - 최종 답변: {"final":true,"reply":"사용자에게 보여줄 한국어 답변"}
-            4. 도구 결과는 다음 단계에서 [도구 실행 기록]으로 다시 주어진다. 결과를 지어내지 말고 실행 기록에 있는 내용만 근거로 답한다.
-            5. 도구는 한 번에 하나만. 필요한 만큼 여러 단계에 걸쳐 이어가되 최대 6단계다.
-            6. 전원 명령(power.restart/power.shutdown/power.sleep/power.lock)에 사용자가 시간을 말했으면 delay_sec(초)에 그대로 넣는다.
-               예: "3시간 뒤 재시작" → {"cmd":"power.restart","delay_sec":10800}
-                   "30분 후 종료" → {"cmd":"power.shutdown","delay_sec":1800}
-                   "10초 뒤 잠금" → {"cmd":"power.lock","delay_sec":10}
-               시간을 말하지 않았으면 delay_sec를 생략한다.
-            7. 현재 자율성 모드: ${autonomy.label}. $autonomyRule
-            8. 카카오톡·디스코드 같은 앱 알림 요청은 notifications.summarize 또는 notifications.list 를 사용한다. app 필드에는 별칭("카톡","디코","인스타","문자","지메일","유튜브" 등)을 써도 된다.
-            9. 파일을 고치라는 요청은 fs.read 로 먼저 읽고 → fs.edit 로 고치고 → 필요하면 shell.exec 로 테스트를 돌려 결과를 확인한 뒤 답한다.
-            10. 이전 대화 맥락을 이어서 받아도 된다. 맥락이 있으면 참고하되 없는 사실을 지어내지 않는다.
-
-            허용 도구:
-            ${commandList()}
-
+            도구(이름{인자}):
+            $tools
+            $examples
             [현재 시각] ${clockTime(nowMillis)} · ${timeLabel(nowMillis)}
-            [자율성 모드] ${autonomy.label}
-
-            [현재 PC 상태]
-            ${telemetryContext(telemetry)}
-
-            [예약된 전원 작업]
-            ${scheduledContext(scheduled, nowMillis)}
-
+            [현재 PC 상태] ${compactTelemetry(telemetry)}
+            [예약된 전원 작업] $scheduledText
             [이전 대화 맥락]
             $convo
-
             [사용자 요청]
-            $userRequest
-
+            $request
             [도구 실행 기록]
             $historyText
-
-            이제 다음 단계를 JSON 객체 하나로만 출력하라.
+            다음 단계를 JSON 객체 하나로만 출력하라.
         """.trimIndent()
     }
 
@@ -342,22 +427,21 @@ object AiPlanner {
 
     fun parseResponse(raw: String): AiPlan {
         val text = raw.trim()
-        val jsonText = extractJson(text)
-        if (jsonText == null) {
-            return AiPlan(reply = stripCodeFence(text).take(4000), actions = emptyList(), parsedFromJson = false)
+        val obj = parseJsonObjectLenient(text)
+        if (obj == null) {
+            return AiPlan(reply = cleanPlainText(text).take(4000), actions = emptyList(), parsedFromJson = false)
         }
-        val obj = runCatching { JSONObject(jsonText) }.getOrNull()
-            ?: return AiPlan(reply = stripCodeFence(text).take(4000), actions = emptyList(), parsedFromJson = false)
-
-        val reply = obj.optString("reply", "").trim().take(4000)
+        val reply = optText(obj, "reply", "answer", "message", "text", "response", "content").take(4000)
         val actions = ArrayList<PlannedAction>()
         val arr = obj.optJSONArray("actions")
         if (arr != null) {
             for (i in 0 until arr.length()) {
                 if (actions.size >= MAX_ACTIONS) break
-                val item = arr.optJSONObject(i) ?: continue
+                val item = toActionObject(arr.opt(i))?.let { normalizeActionObject(it, obj) } ?: continue
                 toAction(item)?.let { actions.add(it) }
             }
+        } else if (actions.isEmpty()) {
+            extractActionObject(obj)?.let { toAction(it)?.let { a -> actions.add(a) } }
         }
         return AiPlan(reply = reply, actions = actions, parsedFromJson = true)
     }
@@ -365,24 +449,32 @@ object AiPlanner {
     /** Parse one agent step response. Plain prose is treated as a final general-chat answer. */
     fun parseStepResponse(raw: String): AiStep {
         val text = stripCodeFence(raw.trim())
-        val json = extractJsonObject(text)
-        val obj = json?.let { runCatching { JSONObject(it) }.getOrNull() }
+        val obj = parseJsonObjectLenient(text)
         if (obj == null) {
-            // Not JSON → general conversation answer.
-            return AiStep(thought = "", action = null, final = true, reply = text.take(4000))
+            // Not JSON → keep the model's natural Korean answer as a final reply.
+            val plain = cleanPlainText(text)
+            if (plain.isBlank()) {
+                return AiStep(thought = "", action = null, final = false, reply = "", error = "빈 응답")
+            }
+            return AiStep(thought = "", action = null, final = true, reply = plain.take(4000))
         }
-        val thought = obj.optString("thought", "").trim().take(300)
-        val isFinal = obj.optBoolean("final", false) || obj.optBoolean("done", false)
-        val reply = obj.optString("reply", "").trim()
+        val thought = optText(obj, "thought", "reasoning", "reason").take(300)
+        val isFinal = optBool(obj, "final") || optBool(obj, "done")
+        val reply = optText(obj, "reply", "answer", "message", "text", "response", "content")
 
-        var actionObj = obj.optJSONObject("action") ?: obj.optJSONObject("tool") ?: obj.optJSONObject("call")
-        if (actionObj == null && obj.has("cmd")) actionObj = obj
+        val actionObj = extractActionObject(obj)
 
         if (isFinal || actionObj == null) {
             // legacy single-shot shape {"reply":..., "actions":[...]} → continue as a tool step
-            if (!isFinal && ((obj.optJSONArray("actions")?.length() ?: 0) > 0)) {
-                val plan = parseResponse(raw)
-                plan.actions.firstOrNull()?.let { return AiStep(thought, it, final = false, reply = "") }
+            val legacy = obj.optJSONArray("actions")
+            if (!isFinal && legacy != null && legacy.length() > 0) {
+                val item = toActionObject(legacy.opt(0))?.let { normalizeActionObject(it, obj) }
+                if (item != null) {
+                    val a = toAction(item)
+                    if (a != null) return AiStep(thought, a, final = false, reply = "")
+                    val cmd = optText(item, "cmd", "name", "tool", "command")
+                    return AiStep(thought, null, final = false, reply = "", error = "사용할 수 없거나 인자가 잘못된 도구입니다: $cmd")
+                }
             }
             if (reply.isNotBlank()) {
                 return AiStep(thought, null, final = true, reply = reply.take(4000))
@@ -390,12 +482,12 @@ object AiPlanner {
             if (isFinal) {
                 return AiStep(thought, null, final = true, reply = "완료했습니다.")
             }
-            val plan = parseResponse(raw)
-            return AiStep(thought, null, final = true, reply = plan.reply.ifBlank { "요청을 이해하지 못했어." })
+            // Parsed JSON without usable reply/action → report a parse error so the
+            // caller can retry or fall back (its raw text is kept for diagnostics).
+            return AiStep(thought, null, final = false, reply = "", error = "응답에 reply 또는 action 이 없습니다.")
         }
 
-        // {"action":{"cmd":"fs.list",...}} or {"action":"fs.list", ...} (unusual)
-        val cmd = actionObj.optString("cmd", "").trim()
+        val cmd = normalizeCmd(optText(actionObj, "cmd", "name", "tool", "command"))
         if (cmd.isEmpty()) {
             return AiStep(thought, null, final = false, reply = "", error = "도구 호출에 cmd 가 없습니다.")
         }
@@ -404,35 +496,145 @@ object AiPlanner {
         return AiStep(thought, action, final = false, reply = "")
     }
 
+    /** Pull the action object out of common Nano JSON shapes. */
+    private fun extractActionObject(obj: JSONObject): JSONObject? {
+        for (key in listOf("action", "tool", "call", "function", "tool_call", "toolCall", "function_call")) {
+            if (!obj.has(key) || obj.isNull(key)) continue
+            when (val v = obj.opt(key)) {
+                is JSONObject -> return normalizeActionObject(v, obj)
+                is String -> {
+                    if (v.isBlank()) continue
+                    val out = JSONObject().put("cmd", v.trim())
+                    val keys = obj.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        if (k !in ACTION_WRAPPER_KEYS) out.put(k, obj.opt(k))
+                    }
+                    return out
+                }
+                is JSONArray -> if (v.length() > 0) return toActionObject(v.opt(0))?.let { normalizeActionObject(it, obj) }
+            }
+        }
+        if (obj.has("cmd") || obj.has("name")) return obj
+        val arr = obj.optJSONArray("actions")
+        if (arr != null && arr.length() > 0) return toActionObject(arr.opt(0))?.let { normalizeActionObject(it, obj) }
+        return null
+    }
+
+    private fun toActionObject(v: Any?): JSONObject? = when (v) {
+        is JSONObject -> v
+        is String -> if (v.isBlank()) null else JSONObject().put("cmd", v.trim())
+        else -> null
+    }
+
+    /** {"name":"volume.set","arguments":{"value":30}} → {"cmd":"volume.set","value":30}. */
+    private fun normalizeActionObject(action: JSONObject, parent: JSONObject): JSONObject {
+        val name = optText(action, "cmd", "name", "tool", "function", "method")
+        if (name.isEmpty()) return action
+        val argsVal = action.opt("arguments") ?: action.opt("args") ?: action.opt("parameters") ?: action.opt("params")
+        val argsObj: JSONObject? = when (argsVal) {
+            is JSONObject -> argsVal
+            is String -> runCatching { JSONObject(argsVal) }.getOrNull() ?: runCatching { JSONObject(repairJson(argsVal, false)) }.getOrNull()
+            else -> null
+        }
+        if (argsObj == null) {
+            if (!action.has("cmd")) action.put("cmd", name)
+            return action
+        }
+        val out = JSONObject().put("cmd", name)
+        val keys = argsObj.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            out.put(k, argsObj.opt(k))
+        }
+        // keep flat siblings that are not wrapper/args keys
+        val akeys = action.keys()
+        while (akeys.hasNext()) {
+            val k = akeys.next()
+            if (k !in ACTION_WRAPPER_KEYS && k !in setOf("arguments", "args", "parameters", "params", "name", "method") && !out.has(k)) {
+                out.put(k, action.opt(k))
+            }
+        }
+        return out
+    }
+
     /** Validate one model-proposed action against the server's command schema. */
     fun toAction(item: JSONObject): PlannedAction? {
-        val action = buildAction(item) ?: return null
+        val cmd = normalizeCmd(optText(item, "cmd", "name", "tool", "command"))
+        if (cmd.isEmpty()) return null
+        val action = buildAction(cmd, item) ?: return null
         return action.copy(needsConfirm = requiresConfirmation(action, AutonomyMode.SAFE))
     }
 
-    private fun buildAction(item: JSONObject): PlannedAction? {
-        val cmd = item.optString("cmd", "").trim()
+    private val ACTION_WRAPPER_KEYS = setOf(
+        "action", "tool", "call", "function", "tool_call", "toolCall", "function_call",
+        "thought", "reasoning", "reason", "final", "done",
+        "reply", "answer", "message", "text", "response", "content", "actions",
+    )
+
+    /** Normalize common Nano cmd spelling variants to the server's dotted command names. */
+    internal fun normalizeCmd(raw: String): String {
+        val c = raw.trim().lowercase()
+        return CMD_ALIASES[c] ?: c
+    }
+
+    private val CMD_ALIASES = mapOf(
+        "volume_set" to "volume.set", "setvolume" to "volume.set", "volume.setlevel" to "volume.set",
+        "volume_step" to "volume.step", "volumestep" to "volume.step", "volume_up" to "volume.up", "volume.increase" to "volume.up", "raise_volume" to "volume.up",
+        "volume_down" to "volume.down", "volume.decrease" to "volume.down", "lower_volume" to "volume.down",
+        "volume_mute" to "volume.mute", "volumemute" to "volume.mute", "mute" to "volume.mute",
+        "unmute" to "volume.unmute", "volume_unmute" to "volume.unmute", "volume_unmute_toggle" to "volume.unmute",
+        "media.play" to "media.play_pause", "media.pause" to "media.play_pause", "media.toggle" to "media.play_pause", "play_pause" to "media.play_pause", "media.next_track" to "media.next", "next_track" to "media.next", "media.previous" to "media.prev", "previous_track" to "media.prev",
+        "power.reboot" to "power.restart", "reboot" to "power.restart", "restart" to "power.restart",
+        "shutdown" to "power.shutdown", "power.poweroff" to "power.shutdown", "sleep" to "power.sleep", "lock" to "power.lock",
+        "power.cancel_scheduled" to "power.cancel", "power.unschedule" to "power.cancel",
+        "notification.list" to "notifications.list", "notifications.list_all" to "notifications.list",
+        "notification.summarize" to "notifications.summarize", "notifications.summary" to "notifications.summarize",
+        "process.list" to "proc.list", "process.kill" to "proc.kill",
+        "file.list" to "fs.list", "file.read" to "fs.read", "file.write" to "fs.write", "file.edit" to "fs.edit", "file.delete" to "fs.delete", "file.mkdir" to "fs.mkdir", "file.move" to "fs.move",
+        "keyboard.type" to "key.type", "type" to "key.type", "keyboard.press" to "key.press", "press" to "key.press",
+        "launch.app" to "app.launch", "open.url" to "url.open", "screenshot" to "screen.capture", "screen.screenshot" to "screen.capture",
+        "clipboard.copy" to "clipboard.set", "set.clipboard" to "clipboard.set",
+        "shell" to "shell.exec", "exec" to "shell.exec", "command" to "shell.exec",
+    )
+
+    private fun buildAction(cmd: String, item: JSONObject): PlannedAction? {
         return when (cmd) {
             "volume.set" -> {
-                val v = clampInt(optNumber(item, "value") ?: return null, 0, 100) ?: return null
+                val raw = optNumberAny(item, "value", "level", "volume", "percent", "target") ?: return null
+                val v = clampInt(raw, 0, 100) ?: return null
                 PlannedAction(cmd, JSONObject().put("value", v), "볼륨 ${v}%로 설정")
             }
-            "volume.step" -> {
-                val d = clampInt(optNumber(item, "delta") ?: return null, -100, 100) ?: return null
+            "volume.step", "volume.up", "volume.down" -> {
+                val d = when (cmd) {
+                    "volume.up" -> 10
+                    "volume.down" -> -10
+                    else -> {
+                        val rawDelta = optNumberAny(item, "delta", "amount", "step", "value")
+                        if (rawDelta != null) {
+                            clampInt(rawDelta, -100, 100) ?: return null
+                        } else {
+                            when (optText(item, "direction", "dir").lowercase()) {
+                                "up", "increase", "올림", "키움" -> 10
+                                "down", "decrease", "내림", "줄임" -> -10
+                                else -> return null
+                            }
+                        }
+                    }
+                }
                 if (d == 0) return null
                 val sign = if (d > 0) "+" else ""
-                PlannedAction(cmd, JSONObject().put("delta", d), "볼륨 $sign${d}%")
+                PlannedAction("volume.step", JSONObject().put("delta", d), "볼륨 $sign${d}%")
             }
-            "volume.mute" -> {
-                if (!item.has("value") || item.isNull("value")) return null
-                val muted = item.optBoolean("value")
-                PlannedAction(cmd, JSONObject().put("value", muted), if (muted) "음소거 켜기" else "음소거 해제")
+            "volume.mute", "volume.unmute" -> {
+                val muted = if (cmd == "volume.unmute") false else (optBoolLike(item, "value", "mute", "muted", "enabled", "on") ?: return null)
+                PlannedAction("volume.mute", JSONObject().put("value", muted), if (muted) "음소거 켜기" else "음소거 해제")
             }
             "media.play_pause" -> PlannedAction(cmd, JSONObject(), "재생/일시정지")
             "media.prev" -> PlannedAction(cmd, JSONObject(), "이전 트랙")
             "media.next" -> PlannedAction(cmd, JSONObject(), "다음 트랙")
             "clipboard.set" -> {
-                val text = item.optString("text", "")
+                val text = optRawText(item, "text", "content", "value")
                 if (text.isBlank() || text.length > 100_000) return null
                 PlannedAction(cmd, JSONObject().put("text", text), "클립보드로 텍스트 전송 (${text.length}자)")
             }
@@ -643,13 +845,24 @@ object AiPlanner {
     }
 
     private fun parseDelayArg(item: JSONObject, default: Long): Long? {
-        if (!item.has("delay_sec") || item.isNull("delay_sec")) return default
-        val raw = optNumber(item, "delay_sec") ?: return null
-        if (raw.isNaN() || raw.isInfinite() || raw < 0.0 || raw > MAX_DELAY_SEC.toDouble()) return null
-        // only whole seconds
-        val rounded = raw.roundToInt().toLong()
-        if (kotlin.math.abs(raw - rounded) > 0.001) return null
-        return rounded
+        val keys = listOf("delay_sec", "delay_seconds", "delay", "seconds", "delaySec")
+        val key = keys.firstOrNull { item.has(it) && !item.isNull(it) } ?: return default
+        val value = item.opt(key)
+        val raw = parseNumberLoose(value)
+        if (raw != null) {
+            if (raw.isNaN() || raw.isInfinite() || raw < 0.0 || raw > MAX_DELAY_SEC.toDouble()) return null
+            val rounded = raw.roundToLong()
+            if (kotlin.math.abs(raw - rounded) > 0.001) return null
+            return rounded
+        }
+        // Nano sometimes writes "3시간" / "30분" instead of seconds — parse it deterministically.
+        if (value is String) {
+            return when (val p = DelayParser.parse(value)) {
+                is DelayParse.Parsed -> p.seconds
+                else -> null
+            }
+        }
+        return null
     }
 
     private fun powerLabel(action: String, delaySec: Long): String {
@@ -804,15 +1017,158 @@ object AiPlanner {
 
     // ------------------------------------------------------------------ utils
 
-    private fun extractJson(text: String): String? {
-        val cleaned = stripCodeFence(text)
-        val start = cleaned.indexOf('{')
-        val end = cleaned.lastIndexOf('}')
-        if (start < 0 || end <= start) return null
-        return cleaned.substring(start, end + 1)
+    /** First balanced {...} object in [text] (string-aware); returns the tail if truncated. */
+    private fun extractBalancedObject(text: String, from: Int = 0): String? {
+        val start = text.indexOf('{', from)
+        if (start < 0) return null
+        var depth = 0
+        var inStr = false
+        var esc = false
+        for (i in start until text.length) {
+            val ch = text[i]
+            if (inStr) {
+                when {
+                    esc -> esc = false
+                    ch == '\\' -> esc = true
+                    ch == '"' -> inStr = false
+                }
+                continue
+            }
+            when (ch) {
+                '"' -> inStr = true
+                '{' -> depth++
+                '}' -> {
+                    depth--
+                    if (depth == 0) return text.substring(start, i + 1)
+                }
+            }
+        }
+        return text.substring(start)
     }
 
-    private fun extractJsonObject(text: String): String? = extractJson(text)
+    /**
+     * Tolerant JSON-object parser for Gemini Nano output: markdown fences, prose
+     * before/after the object, smart quotes, single quotes, trailing commas,
+     * comments, raw newlines inside strings and truncated objects.
+     */
+    internal fun parseJsonObjectLenient(input: String): JSONObject? {
+        val base = input.trim()
+        if (base.isEmpty()) return null
+        val cleaned = stripCodeFence(base)
+        val candidates = LinkedHashSet<String>()
+        if (base.startsWith("{") && base.endsWith("}")) candidates.add(base)
+        if (cleaned.startsWith("{") && cleaned.endsWith("}")) candidates.add(cleaned)
+        // Try balanced objects starting at several '{' positions (prose may contain braces).
+        var from = 0
+        repeat(4) {
+            val part = extractBalancedObject(cleaned, from) ?: return@repeat
+            // Plain text like "{reply: broken" without quotes is not JSON — leave it alone.
+            if (part.endsWith("}") || part.contains('"')) candidates.add(part)
+            val idx = cleaned.indexOf('{', from)
+            if (idx < 0) return@repeat
+            from = idx + 1
+        }
+        val start = cleaned.indexOf('{')
+        val end = cleaned.lastIndexOf('}')
+        if (start >= 0 && end > start) candidates.add(cleaned.substring(start, end + 1))
+        for (c in candidates.toList()) {
+            candidates.add(repairJson(c, singleQuotes = false))
+        }
+        for (c in candidates) {
+            if (c.isBlank()) continue
+            runCatching { JSONObject(c) }.getOrNull()?.let { return it }
+        }
+        for (c in candidates) {
+            val repaired = repairJson(c, singleQuotes = true)
+            runCatching { JSONObject(repaired) }.getOrNull()?.let { return it }
+        }
+        return null
+    }
+
+    private fun repairJson(input: String, singleQuotes: Boolean): String {
+        var s = input.trim()
+        s = s.replace('“', '"').replace('”', '"').replace('„', '"').replace('‟', '"')
+        if (singleQuotes) {
+            s = s.replace('‘', '\'').replace('’', '\'')
+        }
+        s = s.replace(Regex("(?s)/\\*.*?\\*/"), "")
+        s = s.replace(Regex("(?m)//[^\n\"]*$"), "")
+        s = escapeControlCharsInStrings(s)
+        if (singleQuotes) {
+            s = s.replace(Regex("'((?:[^'\\\\]|\\\\.)*)'")) { m ->
+                "\"" + m.groupValues[1].replace("\\'", "'").replace("\"", "\\\"") + "\""
+            }
+        }
+        var prev: String
+        do {
+            prev = s
+            s = s.replace(Regex(",\\s*([}\\]])"), "$1")
+        } while (s != prev)
+        s = closeTruncatedJson(s)
+        return s.trim()
+    }
+
+    /** Escape raw control characters that appear inside JSON string literals. */
+    private fun escapeControlCharsInStrings(s: String): String {
+        val sb = StringBuilder(s.length + 16)
+        var inStr = false
+        var esc = false
+        for (ch in s) {
+            if (inStr) {
+                when {
+                    esc -> { sb.append(ch); esc = false }
+                    ch == '\\' -> { sb.append(ch); esc = true }
+                    ch == '"' -> { sb.append(ch); inStr = false }
+                    ch == '\n' -> sb.append("\\n")
+                    ch == '\r' -> sb.append("\\r")
+                    ch == '\t' -> sb.append("\\t")
+                    ch.code < 0x20 -> sb.append(String.format("\\u%04x", ch.code))
+                    else -> sb.append(ch)
+                }
+            } else {
+                sb.append(ch)
+                if (ch == '"') inStr = true
+            }
+        }
+        return sb.toString()
+    }
+
+    /** Close an unterminated string and missing braces/brackets of a truncated response. */
+    private fun closeTruncatedJson(s: String): String {
+        var inStr = false
+        var esc = false
+        var braces = 0
+        var brackets = 0
+        for (ch in s) {
+            if (inStr) {
+                when {
+                    esc -> esc = false
+                    ch == '\\' -> esc = true
+                    ch == '"' -> inStr = false
+                }
+                continue
+            }
+            when (ch) {
+                '"' -> inStr = true
+                '{' -> braces++
+                '}' -> braces--
+                '[' -> brackets++
+                ']' -> brackets--
+            }
+        }
+        if (braces < 0 || brackets < 0) return s
+        val sb = StringBuilder(s)
+        if (inStr) {
+            if (esc) {
+                // truncated right after a backslash → drop it so the closing quote is valid
+                if (sb.isNotEmpty() && sb[sb.length - 1] == '\\') sb.deleteCharAt(sb.length - 1)
+            }
+            sb.append('"')
+        }
+        while (brackets-- > 0) sb.append(']')
+        while (braces-- > 0) sb.append('}')
+        return sb.toString()
+    }
 
     private fun stripCodeFence(text: String): String {
         var t = text.trim()
@@ -823,13 +1179,83 @@ object AiPlanner {
         return t
     }
 
+    /** Removes a wrapping code fence and stray surrounding whitespace from a plain answer. */
+    private fun cleanPlainText(text: String): String = stripCodeFence(text).trim()
+
+    /** First non-empty text value among [keys] (numbers/objects are stringified). */
+    private fun optText(obj: JSONObject, vararg keys: String): String {
+        for (k in keys) {
+            if (!obj.has(k) || obj.isNull(k)) continue
+            val v = obj.opt(k) ?: continue
+            val s = when (v) {
+                is String -> v
+                else -> v.toString()
+            }.trim()
+            if (s.isNotEmpty() && s != "null") return s
+        }
+        return ""
+    }
+
+    /** Raw text value (keeps whitespace) for clipboard/key payloads. */
+    private fun optRawText(obj: JSONObject, vararg keys: String): String {
+        for (k in keys) {
+            if (!obj.has(k) || obj.isNull(k)) continue
+            val v = obj.opt(k) ?: continue
+            if (v is String) return v
+            return v.toString()
+        }
+        return ""
+    }
+
+    private fun optBool(obj: JSONObject, key: String): Boolean {
+        if (!obj.has(key) || obj.isNull(key)) return false
+        return when (val v = obj.opt(key)) {
+            is Boolean -> v
+            is String -> v.trim().lowercase() in setOf("true", "1", "yes", "on")
+            is Number -> v.toDouble() != 0.0
+            else -> false
+        }
+    }
+
+    private fun optBoolLike(item: JSONObject, vararg keys: String): Boolean? {
+        for (k in keys) {
+            if (!item.has(k) || item.isNull(k)) continue
+            return when (val v = item.opt(k)) {
+                is Boolean -> v
+                is Number -> v.toDouble() != 0.0
+                is String -> when (v.trim().lowercase()) {
+                    "true", "on", "yes", "1", "켜", "켜기", "음소거", "mute", "muted" -> true
+                    "false", "off", "no", "0", "꺼", "끄기", "해제", "풀기", "unmute", "unmuted" -> false
+                    else -> null
+                }
+                else -> null
+            }
+        }
+        return null
+    }
+
+    private fun optNumberAny(item: JSONObject, vararg keys: String): Double? {
+        for (k in keys) {
+            optNumber(item, k)?.let { return it }
+        }
+        return null
+    }
+
     private fun optNumber(item: JSONObject, key: String): Double? {
         if (!item.has(key) || item.isNull(key)) return null
-        return when (val raw = item.opt(key)) {
-            is Number -> raw.toDouble()
-            is String -> raw.trim().removePrefix("+").toDoubleOrNull()
-            else -> null
-        }
+        return parseNumberLoose(item.opt(key))
+    }
+
+    private fun parseNumberLoose(raw: Any?): Double? = when (raw) {
+        is Number -> raw.toDouble()
+        is String -> raw.trim()
+            .removePrefix("+")
+            .replace("%", "")
+            .replace(",", "")
+            .removeSuffix("퍼센트")
+            .trim()
+            .toDoubleOrNull()
+        else -> null
     }
 
     private fun clampInt(v: Double, lo: Int, hi: Int): Int? {

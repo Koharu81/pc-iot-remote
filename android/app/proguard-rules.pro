@@ -1,4 +1,4 @@
-# PC IoT Remote v3.0.0 — R8 code minification + resource shrinking for release builds.
+# PC IoT Remote v3.1.0 — R8 code minification + resource shrinking for release builds.
 #
 # Verification of SDK consumer rules (shipped inside the AAR/jar and applied by R8
 # automatically on top of this file):

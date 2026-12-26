@@ -1,0 +1,182 @@
+package live.koharu.pcremote
+
+import live.koharu.pcremote.ai.LocalIntentRouter
+import live.koharu.pcremote.net.CpuInfo
+import live.koharu.pcremote.net.GpuInfo
+import live.koharu.pcremote.net.MemInfo
+import live.koharu.pcremote.net.NetInfo
+import live.koharu.pcremote.net.ScheduledActionInfo
+import live.koharu.pcremote.net.Telemetry
+import live.koharu.pcremote.net.VolumeState
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class LocalIntentRouterTest {
+
+    private fun telemetry() = Telemetry(
+        ts = 1.0,
+        hostname = "DESKTOP-ACA5T4H",
+        osLabel = "Windows 11",
+        cpu = CpuInfo(23.4, 6, 2900),
+        ram = MemInfo(45.2, 7_616_000_000L, 16_800_000_000L),
+        disk = MemInfo(61.0, 250_000_000_000L, 470_000_000_000L),
+        net = NetInfo(12.3, 2048.0),
+        uptime = 93_784,
+        gpu = GpuInfo("NVIDIA GeForce GTX 1050 Ti", 12.0, 512.0, 4096.0, 41.0, 22.1, 30.0),
+        gpuError = null,
+        volume = VolumeState(37, false),
+        volumeError = null,
+    )
+
+    private fun route(q: String, scheduled: List<ScheduledActionInfo> = emptyList()) =
+        LocalIntentRouter.route(q, telemetry(), scheduled, 1_799_990_000_000L, emptyMap())
+
+    // ------------------------------------------------------------ volume / mute
+
+    @Test
+    fun volumeSetStepAndMute() {
+        val set = route("볼륨 30")!!
+        assertEquals("volume", set.matchedBy)
+        assertEquals(1, set.actions.size)
+        assertEquals("volume.set", set.actions[0].cmd)
+        assertEquals(30, set.actions[0].args.getInt("value"))
+
+        val setPct = route("볼륨 30%로 설정해줘")!!
+        assertEquals(30, setPct.actions[0].args.getInt("value"))
+
+        val up = route("소리 키워")!!
+        assertEquals("volume.step", up.actions[0].cmd)
+        assertEquals(10, up.actions[0].args.getInt("delta"))
+
+        val down = route("소리 좀 줄여줘")!!
+        assertEquals("volume.step", down.actions[0].cmd)
+        assertEquals(-10, down.actions[0].args.getInt("delta"))
+
+        val mute = route("음소거")!!
+        assertEquals("volume.mute", mute.actions[0].cmd)
+        assertTrue(mute.actions[0].args.getBoolean("value"))
+
+        val unmute = route("음소거 풀어줘")!!
+        assertEquals("volume.mute", unmute.actions[0].cmd)
+        assertFalse(unmute.actions[0].args.getBoolean("value"))
+
+        val unmute2 = route("음소거 해제해줘")!!
+        assertFalse(unmute2.actions[0].args.getBoolean("value"))
+
+        // combined set + unmute
+        val both = route("볼륨 30으로 하고 음소거 풀어줘")!!
+        assertEquals(2, both.actions.size)
+        assertEquals("volume.set", both.actions[0].cmd)
+        assertEquals(30, both.actions[0].args.getInt("value"))
+        assertEquals("volume.mute", both.actions[1].cmd)
+        assertFalse(both.actions[1].args.getBoolean("value"))
+    }
+
+    // ------------------------------------------------------------ media
+
+    @Test
+    fun mediaControls() {
+        assertEquals("media.play_pause", route("재생")!!.actions[0].cmd)
+        assertEquals("media.play_pause", route("일시정지")!!.actions[0].cmd)
+        assertEquals("media.play_pause", route("음악 재생해줘")!!.actions[0].cmd)
+        assertEquals("media.next", route("다음곡")!!.actions[0].cmd)
+        assertEquals("media.next", route("다음 곡으로 넘겨줘")!!.actions[0].cmd)
+        assertEquals("media.prev", route("이전 곡 틀어줘")!!.actions[0].cmd)
+    }
+
+    // ------------------------------------------------------------ power
+
+    @Test
+    fun powerCommandsUseDelayParser() {
+        val restart = route("3시간 뒤 재시작")!!
+        assertEquals("power", restart.matchedBy)
+        assertEquals("power.restart", restart.actions[0].cmd)
+        assertEquals(10800L, restart.actions[0].delaySec)
+
+        val shutdown = route("30분 후 종료")!!
+        assertEquals("power.shutdown", shutdown.actions[0].cmd)
+        assertEquals(1800L, shutdown.actions[0].delaySec)
+
+        val lock = route("잠금")!!
+        assertEquals("power.lock", lock.actions[0].cmd)
+        assertEquals(0L, lock.actions[0].delaySec)
+
+        val sleep = route("절전")!!
+        assertEquals("power.sleep", sleep.actions[0].cmd)
+
+        val immediate = route("지금 재시작해줘")!!
+        assertEquals("power.restart", immediate.actions[0].cmd)
+        assertEquals(0L, immediate.actions[0].delaySec)
+
+        // No delay mentioned → 30s default (same as the model delay safety net)
+        val plain = route("재시작해줘")!!
+        assertEquals(30L, plain.actions[0].delaySec)
+    }
+
+    @Test
+    fun powerCancelWinsOverRestartAndAmbiguousTimeAsksClarification() {
+        val cancel = route("재시작 예약 취소해줘")!!
+        assertEquals(1, cancel.actions.size)
+        assertEquals("power.cancel", cancel.actions[0].cmd)
+        assertEquals("power.cancel", route("예약 취소")!!.actions[0].cmd)
+
+        val ambiguous = route("잠깐 뒤 재시작")!!
+        assertEquals("clarify", ambiguous.matchedBy)
+        assertTrue(ambiguous.actions.isEmpty())
+        assertTrue(ambiguous.reply.contains("정확히 알려줘"))
+    }
+
+    // ------------------------------------------------------------ status
+
+    @Test
+    fun statusSummaryUsesTelemetryAndSchedule() {
+        val scheduled = listOf(ScheduledActionInfo("1-1", "restart", 10800, 1_799_995_000.0, 1000))
+        val status = route("PC 상태 요약해줘", scheduled)!!
+        assertEquals("status", status.matchedBy)
+        assertTrue(status.actions.isEmpty())
+        assertTrue(status.reply.contains("DESKTOP-ACA5T4H"))
+        assertTrue(status.reply.contains("CPU 23%"))
+        assertTrue(status.reply.contains("재시작 예약"))
+
+        assertEquals("status", route("CPU")!!.matchedBy)
+        assertEquals("status", route("GPU 온도 어때")!!.matchedBy)
+        assertEquals("status", route("메모리 사용률 알려줘")!!.matchedBy)
+        // Process listing is not a status query
+        assertNull(route("CPU 많이 쓰는 프로세스 보여줘"))
+    }
+
+    // ------------------------------------------------------------ notifications
+
+    @Test
+    fun notificationQueriesAreDetected() {
+        val kakao = route("카톡 알림 요약해줘")!!
+        assertEquals("notification", kakao.matchedBy)
+        assertEquals("카톡", kakao.notificationApp)
+        assertTrue(kakao.notificationSummarize)
+
+        val disco = route("디코 알림 뭐 왔어?")!!
+        assertEquals("notification", disco.matchedBy)
+        assertEquals("디코", disco.notificationApp)
+        assertFalse(disco.notificationSummarize)
+
+        val all = route("알림 요약해줘")!!
+        assertEquals("notification", all.matchedBy)
+        assertNull(all.notificationApp)
+        assertTrue(all.notificationSummarize)
+    }
+
+    // ------------------------------------------------------------ non-commands fall through to the model
+
+    @Test
+    fun generalChatAndAmbiguousQuestionsFallThrough() {
+        assertNull(route("오늘 날씨 어때?"))
+        assertNull(route("안녕?"))
+        assertNull(route("파이썬으로 정렬 함수 짜줘"))
+        assertNull(route("볼륨이 뭐야"))
+        assertNull(route("재생이라는 말 뜻이 뭐야?"))
+    }
+}

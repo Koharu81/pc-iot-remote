@@ -19,6 +19,22 @@ sealed interface AiStatus {
     data class Error(val message: String) : AiStatus
 }
 
+/** One on-device generation result together with the metadata used for diagnostics. */
+data class AiGenOutput(
+    val text: String,
+    val finishReason: Int? = null,
+    val promptTokens: Int? = null,
+    val outputTokens: Int? = null,
+) {
+    /** Short one-line metadata tag shown next to the raw reply in diagnostics. */
+    fun metaLine(): String = buildString {
+        append("finish=").append(finishReason?.toString() ?: "?")
+        if (promptTokens != null || outputTokens != null) {
+            append(" · tokens ").append(promptTokens ?: "?").append("→").append(outputTokens ?: "?")
+        }
+    }
+}
+
 /**
  * Thin wrapper over ML Kit GenAI Prompt API (`com.google.mlkit:genai-prompt`)
  * — on-device Gemini Nano through Android AICore. Every call is guarded so a
@@ -53,6 +69,24 @@ class LocalAi {
         null
     }
 
+    /** Total token limit (input + output) reported by AICore for this device; null when unknown. */
+    suspend fun tokenLimit(): Int? = try {
+        model.getTokenLimit().takeIf { it > 0 }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        null
+    }
+
+    /** Input token count of [prompt] as measured by the on-device model; null when unknown. */
+    suspend fun countTokens(prompt: String): Int? = try {
+        model.countTokens(generateContentRequest(TextPart(prompt)) { temperature = 0.2f; topK = 20 }).totalTokens.takeIf { it > 0 }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        null
+    }
+
     /** Download flow for `FeatureStatus.DOWNLOADABLE` devices. */
     fun download(): Flow<DownloadStatus> = model.download()
 
@@ -65,19 +99,28 @@ class LocalAi {
         }
     }
 
-    suspend fun generate(prompt: String): Result<String> {
+    /** Generation with finish reason / token usage metadata for diagnostics. */
+    suspend fun generateDetailed(prompt: String, maxOutputTokens: Int? = null): Result<AiGenOutput> {
         return try {
             val response = model.generateContent(
                 generateContentRequest(TextPart(prompt)) {
                     temperature = 0.2f
                     topK = 20
+                    if (maxOutputTokens != null) this.maxOutputTokens = maxOutputTokens
                 }
             )
-            val text = response.candidates.firstOrNull()?.text
-            if (text.isNullOrBlank()) {
-                Result.failure(IllegalStateException("Gemini Nano가 빈 응답을 반환했습니다."))
+            val candidate = response.candidates.firstOrNull()
+            val meta = response.usageMetadata
+            val output = AiGenOutput(
+                text = candidate?.text?.trim().orEmpty(),
+                finishReason = candidate?.finishReason,
+                promptTokens = meta?.promptTokenCount,
+                outputTokens = meta?.candidatesTokenCount,
+            )
+            if (output.text.isBlank()) {
+                Result.failure(IllegalStateException("Gemini Nano가 빈 응답을 반환했습니다. (${output.metaLine()})"))
             } else {
-                Result.success(text)
+                Result.success(output)
             }
         } catch (e: CancellationException) {
             throw e
@@ -87,6 +130,9 @@ class LocalAi {
             Result.failure(e)
         }
     }
+
+    suspend fun generate(prompt: String): Result<String> =
+        generateDetailed(prompt).map { it.text }
 
     fun close() {
         try {
