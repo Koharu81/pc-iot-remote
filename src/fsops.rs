@@ -31,90 +31,400 @@ pub fn home_dir() -> Option<PathBuf> {
     std::env::var("HOME").ok().filter(|h| !h.is_empty()).map(PathBuf::from)
 }
 
-/// Resolve a spoken Korean/English special-folder prefix (v7.1.0) under [profile].
-/// `바탕화면/hello.txt` → `<profile>/Desktop/hello.txt`, `다운로드` → `<profile>/Downloads`,
-/// `문서/notes.md` → `<profile>/Documents/notes.md`, `~/test.txt` → `<profile>/test.txt` …
-/// [exists] lets tests inject a mock filesystem. Returns `None` when the first component
-/// is not a special-folder name, so ordinary relative paths keep their old meaning.
-pub(crate) fn resolve_special_folder(raw: &str, profile: &Path, exists: &dyn Fn(&Path) -> bool) -> Option<PathBuf> {
+// ---------------------------------------------------------------------------
+// Special folders & Windows Known Folders (v7.1.1)
+// ---------------------------------------------------------------------------
+
+/// Windows known folders that can be spoken as a path prefix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KnownFolder {
+    Desktop,
+    Downloads,
+    Documents,
+    Pictures,
+    Music,
+    Videos,
+    Home,
+}
+
+/// Map a spoken Korean/English folder name (`바탕화면`, `바탕 화면`, `Desktop`, `다운로드` …) to a [KnownFolder].
+pub(crate) fn known_folder_from_head(head: &str) -> Option<KnownFolder> {
+    let key: String = head.trim().to_lowercase().chars().filter(|c| !c.is_whitespace()).collect();
+    match key.as_str() {
+        "바탕화면" | "데스크톱" | "데스크탑" | "desktop" => Some(KnownFolder::Desktop),
+        "다운로드" | "downloads" | "download" => Some(KnownFolder::Downloads),
+        "문서" | "내문서" | "documents" | "document" | "docs" => Some(KnownFolder::Documents),
+        "사진" | "그림" | "pictures" | "photos" | "photo" => Some(KnownFolder::Pictures),
+        "음악" | "music" => Some(KnownFolder::Music),
+        "동영상" | "비디오" | "videos" | "video" => Some(KnownFolder::Videos),
+        "홈" | "home" | "~" => Some(KnownFolder::Home),
+        _ => None,
+    }
+}
+
+/// Value name inside `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn registry_value_name(kind: KnownFolder) -> Option<&'static str> {
+    match kind {
+        KnownFolder::Desktop => Some("Desktop"),
+        KnownFolder::Downloads => Some("{374DE290-123F-4565-9164-39C4925E467B}"),
+        KnownFolder::Documents => Some("Personal"),
+        KnownFolder::Pictures => Some("My Pictures"),
+        KnownFolder::Music => Some("My Music"),
+        KnownFolder::Videos => Some("My Video"),
+        KnownFolder::Home => None,
+    }
+}
+
+/// Expand `%VAR%` placeholders (case-insensitive, like Windows). Unknown variables stay intact.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn expand_env_vars(input: &str, env: &dyn Fn(&str) -> Option<String>) -> String {
+    fn lookup(env: &dyn Fn(&str) -> Option<String>, name: &str) -> Option<String> {
+        let upper = name.to_ascii_uppercase();
+        let lower = name.to_ascii_lowercase();
+        let mut title = lower.clone();
+        if let Some(first) = title.get_mut(0..1) {
+            first.make_ascii_uppercase();
+        }
+        for cand in [name, upper.as_str(), lower.as_str(), title.as_str()] {
+            if let Some(v) = env(cand) {
+                if !v.is_empty() {
+                    return Some(v);
+                }
+            }
+        }
+        None
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        match after.find('%') {
+            Some(end) if end > 0 => {
+                let name = &after[..end];
+                let valid = name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || matches!(c, '(' | ')'));
+                match (valid, lookup(env, name)) {
+                    (true, Some(v)) => out.push_str(&v),
+                    _ => {
+                        out.push('%');
+                        out.push_str(name);
+                        out.push('%');
+                    }
+                }
+                rest = &after[end + 1..];
+            }
+            _ => {
+                out.push_str(&rest[start..]);
+                rest = "";
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Fallback candidate folders when the OS lookup fails.
+/// `%USERPROFILE%` variants come FIRST (Desktop, 바탕 화면, 바탕화면) — OneDrive is only a last resort,
+/// because a leftover OneDrive folder can exist after OneDrive was uninstalled while it is NOT the visible Desktop.
+pub(crate) fn known_folder_candidates(kind: KnownFolder, profile: &Path) -> Vec<PathBuf> {
+    let od = profile.join("OneDrive");
+    let mut own: Vec<PathBuf> = Vec::new();
+    let mut onedrive: Vec<PathBuf> = Vec::new();
+    match kind {
+        KnownFolder::Desktop => {
+            own.extend([profile.join("Desktop"), profile.join("바탕 화면"), profile.join("바탕화면")]);
+            onedrive.extend([od.join("Desktop"), od.join("바탕 화면"), od.join("바탕화면")]);
+        }
+        KnownFolder::Downloads => {
+            own.extend([profile.join("Downloads"), profile.join("다운로드")]);
+            onedrive.extend([od.join("Downloads"), od.join("다운로드")]);
+        }
+        KnownFolder::Documents => {
+            own.extend([profile.join("Documents"), profile.join("문서"), profile.join("내 문서")]);
+            onedrive.extend([od.join("Documents"), od.join("문서")]);
+        }
+        KnownFolder::Pictures => {
+            own.extend([profile.join("Pictures"), profile.join("사진"), profile.join("그림")]);
+            onedrive.extend([od.join("Pictures"), od.join("사진")]);
+        }
+        KnownFolder::Music => {
+            own.extend([profile.join("Music"), profile.join("음악")]);
+            onedrive.extend([od.join("Music"), od.join("음악")]);
+        }
+        KnownFolder::Videos => {
+            own.extend([profile.join("Videos"), profile.join("동영상"), profile.join("비디오")]);
+            onedrive.extend([od.join("Videos"), od.join("동영상")]);
+        }
+        KnownFolder::Home => {
+            own.push(profile.to_path_buf());
+        }
+    }
+    own.extend(onedrive);
+    own
+}
+
+/// First existing candidate; when none exists default to the first `%USERPROFILE%` variant (`<profile>\Desktop`).
+pub(crate) fn fallback_known_folder(kind: KnownFolder, profile: &Path, exists: &dyn Fn(&Path) -> bool) -> PathBuf {
+    let cands = known_folder_candidates(kind, profile);
+    cands.iter().find(|p| exists(p)).cloned().unwrap_or_else(|| cands[0].clone())
+}
+
+fn trim_trailing_seps(s: &str) -> &str {
+    let t = s.trim();
+    let trimmed = t.trim_end_matches(['\\', '/']);
+    if trimmed.is_empty() || trimmed.ends_with(':') {
+        t
+    } else {
+        trimmed
+    }
+}
+
+/// Resolve a Windows known folder.
+/// 1) [os_path] — `SHGetKnownFolderPath` (always trust Windows itself first).
+/// 2) [registry_value] — `HKCU\...\Explorer\User Shell Folders` (`REG_EXPAND_SZ`, expanded with [env]).
+/// 3) fallback candidates: `%USERPROFILE%\Desktop` / `바탕 화면` / `바탕화면` first, OneDrive last.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn resolve_windows_known_folder(
+    kind: KnownFolder,
+    profile: &Path,
+    os_path: Option<&str>,
+    registry_value: Option<&str>,
+    env: &dyn Fn(&str) -> Option<String>,
+    exists: &dyn Fn(&Path) -> bool,
+) -> PathBuf {
+    if let Some(p) = os_path.map(str::trim).filter(|s| !s.is_empty()) {
+        let expanded = expand_env_vars(p, env);
+        let t = trim_trailing_seps(&expanded);
+        if !t.is_empty() {
+            return PathBuf::from(t);
+        }
+    }
+    if let Some(v) = registry_value.map(str::trim).filter(|s| !s.is_empty()) {
+        let expanded = expand_env_vars(v, env);
+        let t = trim_trailing_seps(&expanded);
+        if !t.is_empty() {
+            return PathBuf::from(t);
+        }
+    }
+    fallback_known_folder(kind, profile, exists)
+}
+
+/// `SHGetKnownFolderPath` + `User Shell Folders` registry lookup on Windows (v7.1.1).
+#[cfg(windows)]
+pub(crate) fn windows_known_folder(kind: KnownFolder, profile: &Path) -> Option<PathBuf> {
+    let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+    let os = win_known::shell_known_folder(kind);
+    let reg = win_known::registry_user_shell_folder(kind);
+    Some(resolve_windows_known_folder(
+        kind,
+        profile,
+        os.as_deref(),
+        reg.as_deref(),
+        &env,
+        &|p| p.exists(),
+    ))
+}
+
+#[cfg(windows)]
+mod win_known {
+    use super::KnownFolder;
+    use windows::core::{GUID, PCWSTR};
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_EXPAND_SZ, REG_SZ,
+        REG_VALUE_TYPE,
+    };
+    use windows::Win32::UI::Shell::{
+        SHGetKnownFolderPath, FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Music,
+        FOLDERID_Pictures, FOLDERID_Profile, FOLDERID_Videos, KNOWN_FOLDER_FLAG,
+    };
+
+    fn folder_id(kind: KnownFolder) -> Option<&'static GUID> {
+        match kind {
+            KnownFolder::Desktop => Some(&FOLDERID_Desktop),
+            KnownFolder::Downloads => Some(&FOLDERID_Downloads),
+            KnownFolder::Documents => Some(&FOLDERID_Documents),
+            KnownFolder::Pictures => Some(&FOLDERID_Pictures),
+            KnownFolder::Music => Some(&FOLDERID_Music),
+            KnownFolder::Videos => Some(&FOLDERID_Videos),
+            KnownFolder::Home => Some(&FOLDERID_Profile),
+        }
+    }
+
+    /// `SHGetKnownFolderPath` — the exact folder Explorer shows (redirection, localization, KFM).
+    pub fn shell_known_folder(kind: KnownFolder) -> Option<String> {
+        let rfid = folder_id(kind)?;
+        unsafe {
+            let path = SHGetKnownFolderPath(rfid as *const GUID, KNOWN_FOLDER_FLAG(0), None).ok()?;
+            let out = path.to_string().ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+            CoTaskMemFree(Some(path.0 as *const core::ffi::c_void));
+            out
+        }
+    }
+
+    /// `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders` value (not yet expanded).
+    pub fn registry_user_shell_folder(kind: KnownFolder) -> Option<String> {
+        let value_name = super::registry_value_name(kind)?;
+        let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders\0"
+            .encode_utf16()
+            .collect();
+        let name: Vec<u16> = value_name.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            let mut hkey = HKEY(std::ptr::null_mut());
+            if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(subkey.as_ptr()), Some(0), KEY_READ, &mut hkey) != ERROR_SUCCESS {
+                return None;
+            }
+            let mut result = None;
+            let mut ty = REG_VALUE_TYPE(0);
+            let mut size: u32 = 0;
+            if RegQueryValueExW(hkey, PCWSTR(name.as_ptr()), None, Some(&mut ty), None, Some(&mut size)) == ERROR_SUCCESS
+                && size > 0
+                && (ty == REG_SZ || ty == REG_EXPAND_SZ)
+            {
+                let mut buf = vec![0u16; (size as usize).div_ceil(2) + 1];
+                let mut size2 = size;
+                if RegQueryValueExW(
+                    hkey,
+                    PCWSTR(name.as_ptr()),
+                    None,
+                    Some(&mut ty),
+                    Some(buf.as_mut_ptr() as *mut u8),
+                    Some(&mut size2),
+                ) == ERROR_SUCCESS
+                {
+                    let n = ((size2 as usize) / 2).min(buf.len());
+                    let s = String::from_utf16_lossy(&buf[..n]);
+                    let s = s.trim_end_matches('\0').trim();
+                    if !s.is_empty() {
+                        result = Some(s.to_string());
+                    }
+                }
+            }
+            let _ = RegCloseKey(hkey);
+            result
+        }
+    }
+}
+
+fn split_first_component(raw: &str) -> (&str, Option<&str>) {
+    match raw.find(['/', '\\']) {
+        Some(i) => (&raw[..i], Some(&raw[i + 1..])),
+        None => (raw, None),
+    }
+}
+
+fn push_relative_parts(base: &mut PathBuf, rest: Option<&str>) {
+    if let Some(rest) = rest {
+        for part in rest.split(['/', '\\']).filter(|s| !s.is_empty() && *s != ".") {
+            base.push(part);
+        }
+    }
+}
+
+/// Explicit `OneDrive\<폴더>\...` input: keep it inside `<profile>\OneDrive` (never guess this path on our own).
+fn onedrive_folder(
+    profile: &Path,
+    written_head: &str,
+    kind: KnownFolder,
+    exists: &dyn Fn(&Path) -> bool,
+    known: &dyn Fn(KnownFolder) -> Option<PathBuf>,
+) -> PathBuf {
+    let od = profile.join("OneDrive");
+    let mut cands: Vec<PathBuf> = vec![od.join(written_head.trim())];
+    for c in known_folder_candidates(kind, profile) {
+        if c.starts_with(&od) && !cands.contains(&c) {
+            cands.push(c);
+        }
+    }
+    if let Some(k) = known(kind) {
+        if k.starts_with(&od) && !cands.contains(&k) {
+            cands.push(k);
+        }
+    }
+    cands.iter().find(|p| exists(p)).cloned().unwrap_or_else(|| cands[0].clone())
+}
+
+/// Resolve a spoken Korean/English special-folder prefix under [profile].
+/// `바탕 화면/hello.txt` → the real Desktop, `다운로드` → Downloads, `문서/notes.md` → Documents,
+/// `~/test.txt` → `<profile>/test.txt` …
+/// [known] is the authoritative OS lookup (Windows Known Folder API/registry); when it returns `None`
+/// (non-Windows, or API/registry failure) the `%USERPROFILE%` candidates are used.
+/// [exists] lets tests inject a mock filesystem. Returns `None` when the first component is not a
+/// special-folder name, so ordinary relative paths keep their old meaning.
+pub(crate) fn resolve_special_folder_with(
+    raw: &str,
+    profile: &Path,
+    exists: &dyn Fn(&Path) -> bool,
+    known: &dyn Fn(KnownFolder) -> Option<PathBuf>,
+) -> Option<PathBuf> {
     let trimmed = raw.trim().trim_matches('"');
     if trimmed.is_empty() {
         return None;
     }
     if trimmed == "~" {
-        return Some(profile.to_path_buf());
+        return Some(known(KnownFolder::Home).unwrap_or_else(|| profile.to_path_buf()));
     }
     if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix("~\\")) {
-        let mut p = profile.to_path_buf();
-        for part in rest.split(['/', '\\']).filter(|s| !s.is_empty()) {
-            p.push(part);
-        }
+        let mut p = known(KnownFolder::Home).unwrap_or_else(|| profile.to_path_buf());
+        push_relative_parts(&mut p, Some(rest));
         return Some(p);
     }
-    let (head, rest) = match trimmed.find(['/', '\\']) {
-        Some(i) => (&trimmed[..i], Some(&trimmed[i + 1..])),
-        None => (trimmed, None),
-    };
-    let key: String = head
-        .trim()
-        .to_lowercase()
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect();
-    let (candidates, default_idx): (Vec<PathBuf>, usize) = match key.as_str() {
-        "바탕화면" | "데스크톱" | "데스크탑" | "desktop" => (
-            vec![
-                profile.join("OneDrive").join("Desktop"),
-                profile.join("OneDrive").join("바탕화면"),
-                profile.join("Desktop"),
-                profile.join("바탕화면"),
-            ],
-            2, // neither exists → USERPROFILE\Desktop
-        ),
-        "다운로드" | "downloads" | "download" => (vec![profile.join("Downloads"), profile.join("다운로드")], 0),
-        "문서" | "내문서" | "documents" | "document" | "docs" => (
-            vec![
-                profile.join("Documents"),
-                profile.join("OneDrive").join("Documents"),
-                profile.join("문서"),
-            ],
-            0,
-        ),
-        "사진" | "그림" | "pictures" | "photos" | "photo" => (
-            vec![profile.join("Pictures"), profile.join("OneDrive").join("Pictures")],
-            0,
-        ),
-        "음악" | "music" => (vec![profile.join("Music")], 0),
-        "동영상" | "비디오" | "videos" | "video" => (vec![profile.join("Videos")], 0),
-        "홈" | "home" => (vec![profile.to_path_buf()], 0),
-        _ => return None,
-    };
-    // Prefer a folder that actually exists (OneDrive-redirected Desktop etc.);
-    // fall back to the plain English Windows default.
-    let mut out = candidates
-        .iter()
-        .find(|p| exists(p))
-        .cloned()
-        .unwrap_or_else(|| candidates[default_idx].clone());
-    if let Some(rest) = rest {
-        for part in rest.split(['/', '\\']).filter(|s| !s.is_empty() && *s != ".") {
-            out.push(part);
-        }
+    let (head, rest) = split_first_component(trimmed);
+    let head_key: String = head.trim().to_lowercase().chars().filter(|c| !c.is_whitespace()).collect();
+    if head_key == "onedrive" {
+        let rest1 = rest?;
+        let (head2, rest2) = split_first_component(rest1);
+        let kind2 = known_folder_from_head(head2)?;
+        let mut p = onedrive_folder(profile, head2, kind2, exists, known);
+        push_relative_parts(&mut p, rest2);
+        return Some(p);
     }
-    Some(out)
+    let kind = known_folder_from_head(head)?;
+    let mut base = match kind {
+        KnownFolder::Home => known(kind).unwrap_or_else(|| profile.to_path_buf()),
+        _ => known(kind).unwrap_or_else(|| fallback_known_folder(kind, profile, exists)),
+    };
+    push_relative_parts(&mut base, rest);
+    Some(base)
+}
+
+/// Convenience wrapper without an OS lookup (tests).
+#[cfg(test)]
+pub(crate) fn resolve_special_folder(raw: &str, profile: &Path, exists: &dyn Fn(&Path) -> bool) -> Option<PathBuf> {
+    resolve_special_folder_with(raw, profile, exists, &|_| None)
 }
 
 pub fn expand_path(raw: &str) -> Result<PathBuf, CmdError> {
-    let trimmed = raw.trim().trim_matches('"');
-    if trimmed.is_empty() {
+    let trimmed_raw = raw.trim().trim_matches('"');
+    if trimmed_raw.is_empty() {
         return Err(CmdError::invalid("path 가 비어 있습니다."));
     }
-    let special = home_dir()
+    #[cfg(windows)]
+    let input = expand_env_vars(trimmed_raw, &|k| std::env::var(k).ok().filter(|v| !v.is_empty()));
+    #[cfg(not(windows))]
+    let input = trimmed_raw.to_string();
+    let profile = home_dir();
+    let known = |kind: KnownFolder| -> Option<PathBuf> {
+        #[cfg(windows)]
+        {
+            profile.as_deref().and_then(|p| windows_known_folder(kind, p))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (kind, &profile);
+            None
+        }
+    };
+    let special = profile
         .as_deref()
-        .and_then(|p| resolve_special_folder(trimmed, p, &|path| path.exists()));
+        .and_then(|p| resolve_special_folder_with(&input, p, &|path| path.exists(), &known));
     let expanded = match special {
         Some(p) => p,
-        None => PathBuf::from(trimmed),
+        None => PathBuf::from(&input),
     };
     Ok(std::path::absolute(&expanded).unwrap_or(expanded))
 }
@@ -296,6 +606,19 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), CmdError> {
     Ok(())
 }
 
+/// Exact on-disk path for display: canonical (resolves junctions/symlinks) without the `\\?\` prefix.
+fn canonical_display_path(path: &Path) -> PathBuf {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let s = resolved.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{}", rest));
+    }
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        return PathBuf::from(rest.to_string());
+    }
+    resolved
+}
+
 pub fn fs_write(args: &Value) -> Result<Value, CmdError> {
     let path = required_path(args, "path")?;
     let content = args
@@ -322,7 +645,18 @@ pub fn fs_write(args: &Value) -> Result<Value, CmdError> {
         }
     }
     atomic_write(&path, content.as_bytes())?;
-    Ok(json!({ "path": path.to_string_lossy(), "bytes": content.len() }))
+    // v7.1.1: confirm the file really landed on disk and report the exact path that was written.
+    let meta = fs::metadata(&path).map_err(|e| io_err("파일 저장 확인 실패", e))?;
+    let final_path = canonical_display_path(&path);
+    let on_disk = meta.len();
+    let message = format!("저장 완료: {} ({} bytes)", final_path.display(), on_disk);
+    Ok(json!({
+        "path": final_path.to_string_lossy(),
+        "bytes": content.len(),
+        "size": on_disk,
+        "verified": true,
+        "message": message,
+    }))
 }
 
 pub fn fs_edit(args: &Value) -> Result<Value, CmdError> {
@@ -1073,6 +1407,13 @@ mod tests {
         let file = dir.join("note.txt");
         let w = fs_write(&json!({ "path": file, "content": "hello\nworld\nhello again\n" })).unwrap();
         assert_eq!(w["bytes"], 24);
+        assert_eq!(w["size"], 24);
+        assert_eq!(w["verified"], true);
+        assert!(w["path"].as_str().unwrap().ends_with("note.txt"));
+        let msg = w["message"].as_str().unwrap();
+        assert!(msg.starts_with("저장 완료: "), "{msg}");
+        assert!(msg.contains("24 bytes"), "{msg}");
+        assert!(msg.contains("note.txt"), "{msg}");
 
         let r = fs_read(&json!({ "path": file })).unwrap();
         assert_eq!(r["total_lines"], 3);
@@ -1220,7 +1561,7 @@ mod tests {
         );
         assert_eq!(resolve_special_folder("홈", &profile, &exists).unwrap(), profile);
 
-        // OneDrive-redirected Desktop exists → prefer it
+        // Neither %USERPROFILE%\Desktop nor 바탕 화면 exists, only a OneDrive\Desktop leftover → last-resort fallback.
         fs::create_dir_all(profile.join("OneDrive").join("Desktop")).unwrap();
         assert_eq!(
             resolve_special_folder("바탕화면/hello.txt", &profile, &exists).unwrap(),
@@ -1239,6 +1580,190 @@ mod tests {
             assert!(resolved.starts_with(&home), "{} not under {}", resolved.display(), home.display());
             assert!(resolved.ends_with(Path::new("Desktop").join("hello.txt")) || resolved.to_string_lossy().contains("OneDrive"));
         }
+        let _ = fs::remove_dir_all(&profile);
+    }
+
+    // ------------------------------------------------------------ v7.1.1 Windows known folders
+
+    #[test]
+    fn known_folder_heads_and_registry_names() {
+        assert_eq!(known_folder_from_head("바탕 화면"), Some(KnownFolder::Desktop));
+        assert_eq!(known_folder_from_head("바탕화면"), Some(KnownFolder::Desktop));
+        assert_eq!(known_folder_from_head("데스크톱"), Some(KnownFolder::Desktop));
+        assert_eq!(known_folder_from_head("데스크탑"), Some(KnownFolder::Desktop));
+        assert_eq!(known_folder_from_head("Desktop"), Some(KnownFolder::Desktop));
+        assert_eq!(known_folder_from_head("다운로드"), Some(KnownFolder::Downloads));
+        assert_eq!(known_folder_from_head("downloads"), Some(KnownFolder::Downloads));
+        assert_eq!(known_folder_from_head("문서"), Some(KnownFolder::Documents));
+        assert_eq!(known_folder_from_head("내 문서"), Some(KnownFolder::Documents));
+        assert_eq!(known_folder_from_head("사진"), Some(KnownFolder::Pictures));
+        assert_eq!(known_folder_from_head("그림"), Some(KnownFolder::Pictures));
+        assert_eq!(known_folder_from_head("음악"), Some(KnownFolder::Music));
+        assert_eq!(known_folder_from_head("동영상"), Some(KnownFolder::Videos));
+        assert_eq!(known_folder_from_head("비디오"), Some(KnownFolder::Videos));
+        assert_eq!(known_folder_from_head("홈"), Some(KnownFolder::Home));
+        assert_eq!(known_folder_from_head("~"), Some(KnownFolder::Home));
+        assert_eq!(known_folder_from_head("notes"), None);
+        assert_eq!(known_folder_from_head("C:"), None);
+
+        assert_eq!(registry_value_name(KnownFolder::Desktop), Some("Desktop"));
+        assert_eq!(
+            registry_value_name(KnownFolder::Downloads),
+            Some("{374DE290-123F-4565-9164-39C4925E467B}")
+        );
+        assert_eq!(registry_value_name(KnownFolder::Documents), Some("Personal"));
+        assert_eq!(registry_value_name(KnownFolder::Pictures), Some("My Pictures"));
+        assert_eq!(registry_value_name(KnownFolder::Music), Some("My Music"));
+        assert_eq!(registry_value_name(KnownFolder::Videos), Some("My Video"));
+        assert_eq!(registry_value_name(KnownFolder::Home), None);
+    }
+
+    #[test]
+    fn expand_env_vars_handles_percent_vars_case_insensitively() {
+        let env = |k: &str| match k.to_ascii_lowercase().as_str() {
+            "userprofile" => Some(r"C:\Users\koharu".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            expand_env_vars(r"%USERPROFILE%\OneDrive\바탕 화면", &env),
+            r"C:\Users\koharu\OneDrive\바탕 화면"
+        );
+        assert_eq!(
+            expand_env_vars(r"%userprofile%\Desktop\hello.txt", &env),
+            r"C:\Users\koharu\Desktop\hello.txt"
+        );
+        // Unknown variables and stray percent signs stay intact
+        assert_eq!(expand_env_vars(r"%NOPE%\x", &env), r"%NOPE%\x");
+        assert_eq!(expand_env_vars("50% done", &env), "50% done");
+        assert_eq!(expand_env_vars("no vars", &env), "no vars");
+    }
+
+    #[test]
+    fn windows_known_folder_trusts_os_then_registry_then_profile_fallback() {
+        let profile = temp_dir("known");
+        let env = |k: &str| match k.to_ascii_lowercase().as_str() {
+            "userprofile" => Some(profile.to_string_lossy().to_string()),
+            _ => None,
+        };
+        let exists = |p: &Path| p.exists();
+
+        // 1) SHGetKnownFolderPath result wins, even with a space in 바탕 화면 and a ghost OneDrive dir present.
+        fs::create_dir_all(profile.join("OneDrive").join("Desktop")).unwrap();
+        fs::create_dir_all(profile.join("Desktop")).unwrap();
+        let os_path = profile.join("OneDrive").join("바탕 화면");
+        let os_str = os_path.to_string_lossy().to_string();
+        assert_eq!(
+            resolve_windows_known_folder(
+                KnownFolder::Desktop,
+                &profile,
+                Some(&os_str),
+                Some(r"%USERPROFILE%\Desktop"),
+                &env,
+                &exists
+            ),
+            os_path
+        );
+
+        // 2) Registry REG_EXPAND_SZ value (expanded) when the API returns nothing.
+        assert_eq!(
+            resolve_windows_known_folder(
+                KnownFolder::Desktop,
+                &profile,
+                None,
+                Some(r"%USERPROFILE%\Desktop"),
+                &env,
+                &exists
+            ),
+            PathBuf::from(format!("{}\\Desktop", profile.display()))
+        );
+        assert_eq!(
+            resolve_windows_known_folder(
+                KnownFolder::Desktop,
+                &profile,
+                None,
+                Some(r"%USERPROFILE%\OneDrive\바탕 화면"),
+                &env,
+                &exists
+            ),
+            PathBuf::from(format!("{}\\OneDrive\\바탕 화면", profile.display()))
+        );
+
+        // 3) Fallback with a ghost OneDrive\Desktop on disk: %USERPROFILE%\Desktop wins.
+        let ghost_profile = temp_dir("ghost");
+        fs::create_dir_all(ghost_profile.join("OneDrive").join("Desktop")).unwrap();
+        fs::create_dir_all(ghost_profile.join("Desktop")).unwrap();
+        assert_eq!(
+            resolve_windows_known_folder(KnownFolder::Desktop, &ghost_profile, None, None, &env, &exists),
+            ghost_profile.join("Desktop")
+        );
+        // Only OneDrive leftovers exist (Desktop missing) → still resolves to the leftover, never panics.
+        fs::remove_dir_all(ghost_profile.join("Desktop")).unwrap();
+        assert_eq!(
+            resolve_windows_known_folder(KnownFolder::Desktop, &ghost_profile, None, None, &env, &exists),
+            ghost_profile.join("OneDrive").join("Desktop")
+        );
+        // Nothing exists → default %USERPROFILE%\Desktop (never OneDrive).
+        let empty_profile = temp_dir("empty");
+        assert_eq!(
+            resolve_windows_known_folder(KnownFolder::Desktop, &empty_profile, None, None, &env, &exists),
+            empty_profile.join("Desktop")
+        );
+        let _ = fs::remove_dir_all(&profile);
+        let _ = fs::remove_dir_all(&ghost_profile);
+        let _ = fs::remove_dir_all(&empty_profile);
+    }
+
+    #[test]
+    fn fallback_prefers_userprofile_desktop_over_ghost_onedrive() {
+        let profile = temp_dir("fallback");
+        fs::create_dir_all(profile.join("OneDrive").join("Desktop")).unwrap();
+        fs::create_dir_all(profile.join("Desktop")).unwrap();
+        let exists = |p: &Path| p.exists();
+        assert_eq!(
+            resolve_special_folder("바탕화면/hello.txt", &profile, &exists).unwrap(),
+            profile.join("Desktop").join("hello.txt")
+        );
+        assert_eq!(
+            resolve_special_folder("바탕 화면/hello.txt", &profile, &exists).unwrap(),
+            profile.join("Desktop").join("hello.txt")
+        );
+        // Korean localized Desktop folder at %USERPROFILE%\바탕 화면 is used when that is the one that exists.
+        fs::remove_dir_all(profile.join("Desktop")).unwrap();
+        fs::create_dir_all(profile.join("바탕 화면")).unwrap();
+        assert_eq!(
+            resolve_special_folder("바탕화면/hello.txt", &profile, &exists).unwrap(),
+            profile.join("바탕 화면").join("hello.txt")
+        );
+        let _ = fs::remove_dir_all(&profile);
+    }
+
+    #[test]
+    fn known_folder_api_lookup_overrides_fallback_for_spaced_desktop() {
+        let profile = temp_dir("knownapi");
+        fs::create_dir_all(profile.join("Desktop")).unwrap();
+        let real_desktop = profile.join("OneDrive").join("바탕 화면");
+        let lookup = |kind: KnownFolder| -> Option<PathBuf> {
+            match kind {
+                KnownFolder::Desktop => Some(real_desktop.clone()),
+                _ => None,
+            }
+        };
+        let exists = |p: &Path| p.exists();
+        // "바탕 화면/hello.txt" (with a space!) resolves to the real desktop handed over by Windows,
+        // ahead of the %USERPROFILE%\Desktop fallback.
+        assert_eq!(
+            resolve_special_folder_with("바탕 화면/hello.txt", &profile, &exists, &lookup).unwrap(),
+            real_desktop.join("hello.txt")
+        );
+        assert_eq!(
+            resolve_special_folder_with("바탕화면/hello.txt", &profile, &exists, &lookup).unwrap(),
+            real_desktop.join("hello.txt")
+        );
+        // Explicit OneDrive path input still points inside <profile>\OneDrive.
+        assert_eq!(
+            resolve_special_folder_with(r"OneDrive\바탕 화면\hello.txt", &profile, &exists, &lookup).unwrap(),
+            real_desktop.join("hello.txt")
+        );
         let _ = fs::remove_dir_all(&profile);
     }
 

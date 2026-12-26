@@ -32,3 +32,14 @@ fun fmtUptime(seconds: Long): String {
 }
 
 fun fmtGhz(mhz: Int?): String? = mhz?.let { String.format(Locale.US, "%.1f GHz", it / 1000.0) }
+
+/** v7.1.1: fs.write step card summary — always show the exact path the server actually wrote to. */
+fun fmtWriteSummary(path: String, bytes: Int, message: String = ""): String {
+    val p = path.trim()
+    val m = message.trim()
+    return when {
+        m.isNotEmpty() -> m
+        p.isNotEmpty() -> "$p · $bytes bytes 저장"
+        else -> "$bytes bytes 저장"
+    }
+}

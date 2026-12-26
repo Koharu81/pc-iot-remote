@@ -1316,7 +1316,7 @@ class PcRemoteViewModel(app: Application) : AndroidViewModel(app) {
             "fs.read" -> "총 ${data.optInt("total_lines", 0)}줄 중 ${data.optInt("start_line", 0)}~${data.optInt("end_line", 0)}줄"
             "fs.list" -> "${data.optInt("count", 0)}개 항목"
             "proc.list" -> "${data.optInt("count", 0)}개 프로세스"
-            "fs.write" -> "${data.optInt("bytes", 0)} bytes 저장"
+            "fs.write" -> fmtWriteSummary(data.optString("path"), data.optInt("bytes", 0), data.optString("message"))
             "fs.edit" -> "${data.optInt("replacements", 0)}곳 수정"
             "volume.set", "volume.step", "volume.mute", "volume.mute_toggle" -> {
                 val level = data.optInt("level", -1)
@@ -1362,6 +1362,13 @@ class PcRemoteViewModel(app: Application) : AndroidViewModel(app) {
                         append("pid=${p.optInt("pid")} ${p.optString("name")} cpu=${p.optDouble("cpu", 0.0)}% mem=${p.optDouble("mem_mb", 0.0)}MB\n")
                     }
                 }
+            }
+            "fs.write" -> buildString {
+                append("path=").append(data.optString("path"))
+                append(" (").append(data.optInt("size", data.optInt("bytes", 0))).append(" bytes, verified=")
+                append(data.optBoolean("verified", false)).append(")")
+                val m = data.optString("message")
+                if (m.isNotBlank()) append(" — ").append(m)
             }
             "screen.capture" -> "화면 캡처 ${data.optInt("width")}×${data.optInt("height")} JPEG ${data.optInt("bytes")} bytes — 이미지 자체는 텍스트 모델이 볼 수 없습니다."
             else -> data.toString().take(2000)
