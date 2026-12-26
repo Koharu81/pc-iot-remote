@@ -74,7 +74,7 @@ pub fn extract_tunnel_url(line: &str) -> Option<String> {
     None
 }
 
-/// External pairing URI understood by Android v3.2.0+ (`QrPayload`); v6.0.0 emits `ver=6.0.0`.
+/// External pairing URI understood by Android v3.2.0+ (`QrPayload`); v7.0.0 emits `ver=7.0.0`.
 pub fn external_pairing_uri(url: &str, pin: &str, version: &str) -> String {
     format!(
         "pcremote://pair?url={}&pin={}&ver={}",
@@ -335,22 +335,22 @@ mod tests {
 
     #[test]
     fn external_pairing_uri_percent_encodes_url() {
-        let uri = external_pairing_uri("https://brave-tiger-4821.trycloudflare.com/", "482913", "6.0.0");
+        let uri = external_pairing_uri("https://brave-tiger-4821.trycloudflare.com/", "482913", "7.0.0");
         assert_eq!(
             uri,
-            "pcremote://pair?url=https%3A%2F%2Fbrave-tiger-4821.trycloudflare.com&pin=482913&ver=6.0.0"
+            "pcremote://pair?url=https%3A%2F%2Fbrave-tiger-4821.trycloudflare.com&pin=482913&ver=7.0.0"
         );
-        let custom = external_pairing_uri("https://remote.koharu.live:8443/a b", "482913", "6.0.0");
+        let custom = external_pairing_uri("https://remote.koharu.live:8443/a b", "482913", "7.0.0");
         assert_eq!(
             custom,
-            "pcremote://pair?url=https%3A%2F%2Fremote.koharu.live%3A8443%2Fa%20b&pin=482913&ver=6.0.0"
+            "pcremote://pair?url=https%3A%2F%2Fremote.koharu.live%3A8443%2Fa%20b&pin=482913&ver=7.0.0"
         );
         assert_eq!(percent_encode("a-b_c.d~"), "a-b_c.d~");
-        // v6 default fixed domain pairing URI.
-        let fixed = external_pairing_uri(crate::tunnel::DEFAULT_PUBLIC_URL, "482913", "6.0.0");
+        // v7 default fixed domain pairing URI.
+        let fixed = external_pairing_uri(crate::tunnel::DEFAULT_PUBLIC_URL, "482913", "7.0.0");
         assert_eq!(
             fixed,
-            "pcremote://pair?url=https%3A%2F%2Fremote.koharu.live&pin=482913&ver=6.0.0"
+            "pcremote://pair?url=https%3A%2F%2Fremote.koharu.live&pin=482913&ver=7.0.0"
         );
     }
 
