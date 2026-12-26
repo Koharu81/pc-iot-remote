@@ -1,0 +1,56 @@
+# --- Rust / Cargo ---
+/target/
+**/*.rs.bk
+*.pdb
+*.old
+
+# --- Release binaries / archives (published as GitHub Release assets, never committed) ---
+*.exe
+*.apk
+*.aab
+*.idsig
+*.zip
+*.dmg
+*.msi
+*.tar.gz
+
+# --- Signing material & secrets (CRITICAL — public repo) ---
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.pem
+*.key
+key.properties
+keystore.properties
+android/keystore.properties
+android/release-signing.keystore
+android/pcremote-release.jks
+.env
+.env.*
+!/.env.example
+local.properties
+android/local.properties
+
+# --- Android / Gradle build output & caches ---
+android/.gradle/
+android/build/
+android/app/build/
+android/.kotlin/
+android/.idea/
+android/captures/
+android/*.iml
+*.iml
+.gradle/
+.gradle-cache/
+gradle.properties.bak
+
+# --- Logs / OS junk ---
+*.log
+.DS_Store
+Thumbs.db
+*.tmp
+*.swp
+*~
+.idea/
+.vscode/

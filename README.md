@@ -1,0 +1,249 @@
+# PC IoT Remote v3.0.0
+
+추가 하드웨어 없이 **Rust 단일 바이너리 PC 서버 + 폰(Android 앱 / PWA)** 로 PC 상태 확인·전원 예약·원격 화면·마우스/키보드·셸/파일 제어·온디바이스 AI 비서·알림 요약·QR 페어링·자동 업데이트까지 하는 로컬 WebSocket 리모컨.
+
+```
+pc-iot-remote/
+├─ Cargo.toml, Cargo.lock, src/          Rust PC 서버 v3 (단일 정적 바이너리)
+│   ├─ main.rs, args.rs                  CLI, 페어링 QR 배너(pcremote://pair...), graceful shutdown
+│   ├─ ws.rs                             PIN 인증, 이벤트 브로드캐스트, 화면 뷰어 채널(바이너리 프레임)
+│   ├─ control.rs                        명령 검증·디스패치 (power/volume/media/clipboard/shell/fs/proc/launch/input/update)
+│   ├─ schedule.rs                       delay_sec 전원 예약 엔진 (내부 타이머 + Windows shutdown /t, 취소/브로드캐스트)
+│   ├─ screen.rs                         Win32 GDI BitBlt+GetDIBits 캡처, 멀티모니터(origin_x/origin_y 포함 v3 프레임 헤더), 뷰어별 독립 설정, 박스 스케일, JPEG(jpeg-encoder), 프레임 diff 스킵
+│   ├─ input.rs                          SendInput 마우스/키보드(유니코드 한글 입력, 키 조합 파서)
+│   ├─ shell.rs, fsops.rs, procs.rs      셸 실행(타임아웃·출력 상한), 파일 CRUD(원자적 쓰기), 프로세스 목록/종료, 앱 실행/URL 열기
+│   ├─ update.rs, sha256.rs              GitHub Releases 확인/다운로드/SHA-256 검증/Windows 자기 교체 + 재시작
+│   ├─ state.rs, telemetry.rs, platform.rs, gpu.rs, qr.rs, wol.rs, netinfo.rs, assets.rs
+├─ static/                               임베드 PWA (텔레메트리 + 전원 지연/예약 + 원격 화면·터치패드·키보드 + ?pair= 페어링)
+├─ tests/e2e.rs                          실제 바이너리를 띄우는 HTTP/WebSocket E2E 테스트 (16개)
+├─ build-windows.bat, start.bat          Windows 빌드 / 실행 스크립트
+├─ pc-iot-remote.exe                     (GitHub Release 자산) Windows x64 실행 파일
+├─ .github/workflows/release.yml         v* 태그 → exe + apk + SHA256SUMS.txt 자동 릴리스
+└─ android/                              Android 네이티브 앱 (Kotlin + Compose + Gemini Nano + CameraX/ML Kit QR + 알림 리스너)
+```
+
+---
+
+## 1. PC 서버 (Rust) — v3 기능 요약
+
+1. **최적화** — LTO·codegen-units=1·panic=abort·strip, 바이너리 WebSocket 프레임(`0x01`+v3 헤더+JPEG, base64 없음), **화면 뷰어가 없으면 캡처 루프는 완전히 정지**(유휴 CPU ≈ 0%), 뷰어별 FPS/화질/스케일 적응형, 픽셀 해시가 같으면 프레임 스킵(인코딩·전송 생략), 텔레메트리/브로드캐스트 경로 `Arc` 공유.
+2. **원격 화면 + 마우스/키보드** — Chrome 원격 데스크톱 스타일. Windows GDI 캡처(멀티 모니터 인덱스), **v3 바이너리 프레임 헤더에 모니터 원점(`origin_x`, `origin_y`)·전체 크기(`monitor_width`, `monitor_height`) 포함** → Android/PWA 직접 터치가 선택한 모니터의 가상 데스크톱 좌표로 정확히 매핑됩니다. `screen.start/stop/config/capture/monitors`, `mouse.*`, `key.type`(한글 유니코드), `key.press`(Ctrl+C / Ctrl+Shift+Esc / Alt+Tab / Win+D / Enter / F1..F12 등).
+   - **멀티모니터 직접 터치**: `screen.monitors` / `screen.start` 응답에 `virtual_desktop{x,y,width,height}` 를 함께 주고, 각 모니터에 `origin_x/origin_y` 를 포함. 클라이언트는 탭 좌표를 `(monitor origin + 정규화 좌표 × 모니터 크기 − 가상 데스크톱 원점) ÷ 가상 데스크톱 크기` 로 변환해 `mouse.move{x,y}` 로 보냅니다(0,0 가정 제거). `mouse.move{monitor,x,y}` 로 서버가 직접 모니터 기준 좌표를 변환하는 방법도 지원합니다.
+   - **뷰어별 독립 스트림 설정**: 각 연결이 자기 `ScreenConfig` 를 가지며(`fps` 1~15, `quality` 10~95, `scale` 0.25~1.0, `monitor` 0~15 로 클램프), 같은 설정끼리 묶어 캡처합니다. 한 뷰어가 탭을 나가거나 화면 설정을 바꿔도 다른 뷰어의 스트림은 끊기거나 바뀌지 않습니다. `screen_error` 는 보고 있는 뷰어에게만 전달됩니다.
+3. **지연 전원 버그 수정** — `power.restart/shutdown/sleep/lock` 에 `delay_sec`(0~31,536,000초) 지원. Windows 재시작·종료는 `shutdown /r|/s /t <delay_sec>` 를 그대로 넘기고 예약 메타데이터를 추적해 텔레메트리·`power.status`·`scheduled_action` 이벤트로 카운트다운을 표시. `power.cancel` 은 내부 타이머(절전·잠금)와 Windows `shutdown /a` 를 모두 취소.
+4. **최대 PC 제어 범위** — `shell.exec`, `fs.list/read/write/edit/mkdir/move/delete`, `proc.list/kill`, `app.launch`, `url.open`, `screen.capture`, `mouse.*`, `key.*`.
+5. **QR 코드 로그인** — 시작 시 터미널에 `pcremote://pair?host=<LAN_IP>&port=<PORT>&pin=<PIN>&ver=3.0.0` QR 출력(+ 평문 주소·PIN 병기). Android 앱의 **QR 촬영**(CameraX + ML Kit Barcode Scanning)으로 주소/PIN 자동 입력·자동 연결. 브라우저 PWA 는 `?pair=<pcremote://...>` 또는 `?pin=123456` URL 지원.
+6. **자동 업데이트(PC + 앱)** — GitHub Releases 의 최신 릴리스(`pc-iot-remote.exe` / `pc-iot-remote.apk` / 선택 `SHA256SUMS.txt`)를 확인·다운로드·SHA-256 검증.
+   - PC: `app.version` / `update.check` / `update.apply` 명령 + `--check-update` / `--update` / `--update-repo <owner/repo>` 플래그. Windows 는 실행 중 exe 를 `pc-iot-remote.exe.old` 로 옮기고 새 exe 를 배치한 뒤 새 프로세스를 띄우고 정상 종료(다음 시작 때 `.old` 정리).
+   - 앱: 설정 탭 **업데이트** 카드(현재 버전, 저장소, 업데이트 확인, 변경 사항, 다운로드 및 설치 + 진행률, SHA-256 검증, `FileProvider` + `REQUEST_INSTALL_PACKAGES` 로 설치 화면). 앱 시작 시 6시간에 한 번 조용히 확인.
+
+### 실행
+
+| 방법 | 설명 |
+| --- | --- |
+| `pc-iot-remote.exe` 더블클릭 또는 `start.bat` | 바로 실행 (Rust 불필요) |
+| `build-windows.bat` | Rust(1.85+)로 MSVC 네이티브 릴리스 빌드 → `pc-iot-remote.exe` 복사 |
+| `cargo run --release -- --port 8765` | 직접 실행 |
+
+```
+Listening on http://0.0.0.0:8765/
+========================================================
+  PC IoT Remote 3.0.0
+  PC: DESKTOP-XXXX  (Windows 11 ...)
+========================================================
+  폰에서 아래 주소를 여세요 (PC와 같은 Wi-Fi/LAN):
+    http://192.168.0.12:8765/
+    http://127.0.0.1:8765/
+
+  페어링 PIN: 482913
+  자동 업데이트 저장소: Koharu81/pc-iot-remote
+
+  QR — Android 앱의 [QR 촬영]으로 스캔하면 주소·PIN이 자동 입력됩니다:
+  pcremote://pair?host=192.168.0.12&port=8765&pin=482913&ver=3.0.0
+  █▀▀▀▀▀█ ... (ANSI QR)
+  (브라우저 PWA 로그인용: http://192.168.0.12:8765/?pair=pcremote%3A%2F%2Fpair%3F...)
+```
+
+### 옵션
+
+```
+--host <주소>           바인딩 주소 (기본 0.0.0.0 = LAN 전체, 127.0.0.1 로 제한 가능)
+--port <포트>           기본 8765 (0 = 임의 포트)
+--pin <PIN>             고정 PIN (미지정 시 REMOTE_PIN 환경변수 또는 임의 6자리)
+--qr / --no-qr          터미널 QR 강제 출력 / 미출력
+--wol <MAC>             Wake-on-LAN 매직패킷 전송 후 종료
+--broadcast <IP>        WOL 브로드캐스트 주소 (기본 255.255.255.255)
+--wol-port <포트>       WOL UDP 포트 (기본 9)
+--update-repo <o/r>     자동 업데이트 저장소 (owner/repo, 설정 파일에 저장)
+                        기본값 Koharu81/pc-iot-remote · 환경변수 PC_REMOTE_UPDATE_REPO · 설정 파일 %APPDATA%\pc-iot-remote\config.json
+--check-update          최신 릴리스 확인 후 종료 (업데이트 있으면 종료 코드 1, 실패 2)
+--update                최신 릴리스 다운로드·검증·교체·재시작 (Windows)
+-V, --version / -h, --help
+```
+
+업데이트 저장소는 앱의 **설정 → 업데이트** 에서도 바꿀 수 있습니다(`settings.set` → `%APPDATA%\pc-iot-remote\config.json` 저장). 릴리스를 배포할 저장소를 만들고 `v3.0.1` 같은 태그를 푸시하면 `.github/workflows/release.yml` 이 exe·apk·`SHA256SUMS.txt` 를 자동 첨부합니다(이미 같은 태그의 릴리스가 공개되어 있으면 자산을 덮어쓰지 않고 건너뜁니다).
+
+### Windows 방화벽
+
+폰에서 접속이 안 되면 8765 포트를 허용하세요(첫 실행 시 방화벽 창에서 **개인 네트워크** 체크). 관리자 PowerShell/CMD:
+
+```bat
+netsh advfirewall firewall add rule name="PC IoT Remote" dir=in action=allow protocol=TCP localport=8765
+```
+
+### WebSocket 프로토콜 (`/ws`)
+
+- 인증: 연결 직후 `{"type":"auth","pin":"482913"}` → 실패 5회면 종료(4003), 15초 내 미인증 시 종료(4008). 성공 응답에 `features`(volume/media/power/clipboard/screen/input/shell/fs/proc/launch/update_check/update_apply/schedule), `version`, `update_repo` 포함.
+- 텔레메트리(1초): `cpu`, `ram`, `disk`, `net`, `uptime`, `gpu`(+`gpu_error`), `volume`(+`volume_error`), **`scheduled`**(예약 전원 목록 + `remaining_sec`), `scheduled_count`.
+- 이벤트: `scheduled_action` (예약/취소/만료 시 전체 목록), `scheduled_executed` (지연 절전·잠금 실행 결과), `screen_error`.
+- 명령: `{"type":"cmd","id":"...","cmd":"...", ...인자}` → `{"type":"result","id":"...","ok":true,"data":{...}}`
+
+| 분류 | 명령 |
+| --- | --- |
+| 볼륨/미디어 | `volume.get/set/step/mute_toggle/mute`, `media.play_pause/prev/next` |
+| 클립보드 | `clipboard.set{text}` |
+| 전원 | `power.lock{delay_sec?}`, `power.sleep{confirm,delay_sec?}`, `power.restart{confirm,delay_sec?,reason?}`, `power.shutdown{...}`, `power.cancel`, `power.status` |
+| 화면 | `screen.start{fps?,quality?,scale?,monitor?}`, `screen.stop`, `screen.config{fps?,quality?,scale?,monitor?}`, `screen.capture{quality?,scale?,monitor?}` (단일 JPEG base64), `screen.monitors` (모니터 목록 + `virtual_desktop`) |
+| 입력 | `mouse.move{x,y}`(가상 데스크톱 기준 절대 0~1) / `{x,y,monitor?}`(모니터 내부 기준 0~1) / `{dx,dy}`(상대), `mouse.click{button?,double?}`, `mouse.down/up{button?}`, `mouse.scroll{dy,dx}`, `key.type{text}`, `key.press{combo}` |
+| 셸/파일/프로세스 | `shell.exec{command,shell?,cwd?,timeout_sec?}`, `fs.list{path?,depth?}`, `fs.read{path,offset_line?,max_lines?}`, `fs.write{path,content,create_dirs?}`, `fs.edit{path,old_text,new_text,replace_all?}`, `fs.mkdir{path}`, `fs.move{src,dst}`, `fs.delete{path,recursive?}`, `proc.list{filter?,limit?}`, `proc.kill{pid?|name?}`, `app.launch{target,args?}`, `url.open{url}` |
+| 앱/설정/업데이트 | `app.version`, `settings.get`, `settings.set{key:"update_repo",value}`, `update.check{repo?}`, `update.apply{repo?}` |
+
+**전원 지연 규칙**
+- `delay_sec` 은 0~31,536,000 정수(초). 생략 시 재시작/종료는 30초(안전 창), 절전/잠금은 0(즉시).
+- Windows `power.restart/shutdown`: `shutdown /r|/s /t <delay_sec>` 로 OS 타이머에 위임(기존 예약은 자동 취소 후 재예약). `power.sleep/lock` 의 지연은 서버 내부 타이머(취소 가능).
+- `power.cancel`: 내부 타이머 중단 + Windows `shutdown /a`. 취소할 것이 없으면 `not_scheduled`.
+- Windows 가 아닌 OS: `power.*`(status 제외), `screen.*`(stop 제외), `mouse.*`, `key.*`, 볼륨/미디어/클립보드는 `unsupported` + "Windows에서만 지원됩니다" 오류. `shell.exec(sh)`, `fs.*`, `proc.*`, `app.launch`, `url.open`, `update.check` 는 Linux 등에서도 동작합니다.
+
+**화면 바이너리 프레임 형식 (v3, `screen.start` 이후 해당 연결에만 전송)**
+
+```
+offset  size  field
+0       1     0x01 (매직)
+1       1     0x02 (JPEG + 모니터 원점 메타데이터; 구버전 0x01 30바이트 헤더도 디코더 호환)
+2       8     seq            u64 little-endian (프레임 번호, 설정 그룹별)
+10      4     width          u32 LE (스케일 후 JPEG 가로 픽셀)
+14      4     height         u32 LE (스케일 후 JPEG 세로 픽셀)
+18      8     ts_ms          u64 LE (캡처 시각, epoch ms)
+26      4     jpeg_len       u32 LE
+30      4     origin_x       i32 LE (캡처한 모니터의 가상 데스크톱 X 원점)
+34      4     origin_y       i32 LE (캡처한 모니터의 가상 데스크톱 Y 원점)
+38      4     monitor_width  u32 LE (스케일 전 모니터 전체 가로 픽셀)
+42      4     monitor_height u32 LE (스케일 전 모니터 전체 세로 픽셀)
+46      N     JPEG bytes
+```
+
+- `screen.start` 응답의 `data`: `{viewing, config, monitors:[{index,name,origin_x,origin_y,x,y,width,height,primary}], count, virtual_desktop:{x,y,width,height}, binary_header}`.
+- `screen.monitors` 응답의 `data`: `{monitors:[...], count, virtual_desktop:{x,y,width,height}}`.
+- 뷰어가 1명 이상일 때만 캡처 루프가 돌고, 0명이 되면 `Notify` 에서 대기(유휴 CPU ≈ 0%). 연결이 끊기면 자동으로 뷰어 해제.
+- **뷰어별 독립 설정**: 스트리밍 설정(`fps 1~15`, `quality 10~95`, `scale 0.25~1.0`, `monitor 0~15`)은 각 연결의 `Conn.config` 에 저장되고, 서버는 같은 설정의 뷰어끼리 묶어 한 번 캡처해 해당 그룹에만 보냅니다. 한 클라이언트가 `screen.config` 를 바꾸거나 `screen.stop`/연결 종료해도 다른 뷰어의 설정·프레임·diff 상태는 그대로 유지됩니다. 느린 뷰어는 채널 용량 1로 오래된 프레임을 버립니다.
+- **직접 터치 좌표 매핑**: 클라이언트는 프레임의 `origin_x/origin_y/monitor_width/monitor_height` 와 `screen.start` 응답의 `virtual_desktop` 으로
+  `vx = (origin_x + nx × monitor_width − vd.x) ÷ vd.width`, `vy = (origin_y + ny × monitor_height − vd.y) ÷ vd.height`
+  를 계산해 `mouse.move{x:vx,y:vy}` 로 보냅니다. 모니터가 `(0,0)` 에서 시작하지 않아도(오른쪽 보조 모니터, 음수 원점 모니터) 정확히 클릭됩니다. 구버전 v2 프레임(0x01)은 원점 0,0 으로 그대로 표시됩니다.
+
+### 최적화 설계 (v2/v3)
+
+- **Rust**: `opt-level=3`, `lto=true`, `codegen-units=1`, `strip=true`, `panic="abort"`. 의존성은 axum/tokio/serde_json/sysinfo/qrcode/rand + 순수 Rust `jpeg-encoder` + `base64` 뿐.
+- **유휴 CPU ≈ 0%**: 인증 클라이언트 0명이면 텔레메트리·화면 캡처 루프 모두 정지(E2E 테스트 `idle_cpu_stays_near_zero_without_clients` 가 2.5초간 CPU 사용 < 0.15초 검증).
+- **프레임 스킵**: 스케일된 RGB 버퍼 FNV-1a 해시 비교 → 화면이 그대로면 JPEG 인코딩과 전송을 건너뜀.
+- **Android**: 릴리스 `isMinifyEnabled=true`, `isShrinkResources=true`(R8 + 리소스 축소, ML Kit/CameraX/OkHttp keep 규칙), ARM ABI 필터(arm64-v8a, armeabi-v7a → 에뮬레이터 x86 네이티브 제외), 화면 프레임은 `Channel(CONFLATED)` + `Dispatchers.Default` 에서 비트맵 디코딩(메인 스레드 디코딩 없음), 화면 탭 전용 StateFlow 로 프레임 수신 시 전체 화면 재구성 방지, AI 추천 칩은 쿨다운/디바운스(수동 2초·명령 완료 15초·상태 변화 90초).
+
+### 빌드 (Windows)
+
+```bat
+:: Rust 1.85+ (https://rustup.rs)
+build-windows.bat
+:: 또는
+cargo build --release --locked
+```
+
+### 테스트
+
+```bash
+cargo test --locked
+```
+
+- 단위 테스트 67개: `args`(6), `control`(7), `schedule`(6, 지연 예약·취소·교체·브로드캐스트), `screen`(9: 설정 클램프 경계·v3 프레임 헤더(원점/모니터 크기)·구버전 v2 헤더 호환·**멀티모니터 가상 데스크톱 좌표 매핑**(오른쪽/음수 원점/단일)·박스 스케일·JPEG 인코딩·비Windows 오류), `input`(4, 키 조합 파서·인자 검증·`mouse.move{monitor}` 검증·비Windows), `fsops`(4, EOF 이후 라인 범위·한글 줄 읽기 포함), `shell`(5, 타임아웃·출력 절단·**MB 문자 경계 안전 절단**·UTF-8), `procs`(3), `update`(10, semver·릴리스 파싱·SHA-256·로컬 HTTP 목·리다이렉트·체크섬 불일치), `sha256`(1, 표준 벡터), `wol`(2), `gpu`(4), `qr`(1), `netinfo`(1), `main`(1), `telemetry` 포함.
+- E2E 16개 (`tests/e2e.rs`): 정적 PWA 서빙, PIN 인증/오류/5회 잠금(4003), 텔레메트리 스키마(+`scheduled`), 2클라이언트 동일 브로드캐스트, ping/pong, 잘못된 메시지, 명령 검증, confirm 필수 + `delay_sec` 범위 검증, 비Windows `unsupported`, 수집기 재기동, `--wol`, CLI, **v2/v3**: `app.version`/features/예약 상태, WS 경유 `fs.write→read→edit→list→delete`·`proc.list`·`shell.exec(sh)`·settings·`screen.start` unsupported, 페어링 QR 배너(`pcremote://pair?...`+`?pair=`+ANSI QR), **무클라이언트 유휴 CPU 검증**.
+- Rust 컴파일러 경고 0개 (Linux x86_64 / Windows gnullvm 모두).
+
+---
+
+## 2. 폰에서 쓰기
+
+### 방법 A — 브라우저 PWA (설치 불필요)
+
+폰 Chrome에서 `http://<PC IP>:8765/` → PIN 입력(또는 `http://<PC IP>:8765/?pair=<pcremote://...>` 링크/QR) → "홈 화면에 추가". 라이트/다크 자동, 자동 재연결.
+- v1 기능(텔레메트리, 볼륨, 미디어, 전원, 클립보드) + **전원 지연 선택(즉시/30초/5분/30분/1시간/3시간)** + **예약 카운트다운** + **원격 화면**(바이너리 프레임, 터치패드/직접 터치, 왼쪽·오른쪽 클릭, 텍스트 입력/키 버튼, 모니터·화질·크기·FPS 선택, FPS 표시).
+
+### 방법 B — Android 네이티브 앱 (`android/`, 패키지 `live.koharu.pcremote`, v3.0.0)
+
+- Kotlin 2.1.20 + Jetpack Compose, `minSdk 26`, `targetSdk 35`, `versionCode 3` / `versionName 3.0.0`. `pc-iot-remote.apk` 를 폰에 복사하거나 `adb install pc-iot-remote.apk` (v3 서명 키는 공개 저장소에 포함되지 않습니다 — 아래 서명 항목 참고).
+- **연결 화면**: PC 주소/PIN 직접 입력 또는 **[QR 촬영으로 자동 연결]** (CameraX + ML Kit Barcode Scanning, 카메라 권한 거부 시 안내·재요청). `pcremote://pair?...` 와 `http://ip:port/?pin=...` 모두 인식. 성공 시 저장 후 즉시 연결.
+- **리모컨 탭**: v1 기능 + 전원 지연 칩(즉시/30초/5분/30분/1시간/3시간) + 확인 다이얼로그에 정확한 지연(`3시간 (10,800초) 뒤 · HH:mm:ss 예정`) + **예약된 전원 작업 카드**(남은 시간 카운트다운, 예약 취소).
+- **화면 탭**: 원격 화면 캔버스.
+  - **터치패드 모드**: 드래그=커서 상대 이동, 탭=왼쪽 클릭, 두 손가락 탭=오른쪽 클릭, 두 손가락 드래그=스크롤, 길게 눌러 드래그=왼쪽 버튼 누른 채 이동.
+  - **직접 터치 모드**: 화면의 원하는 좌표를 탭하면 그 위치로 이동+클릭(현재 배율/이동 변환 반영, **선택한 모니터의 origin_x/origin_y·monitor_width/height·virtual_desktop 으로 가상 데스크톱 좌표를 계산**해 멀티모니터에서도 정확), 두 손가락 핀치=확대/축소(1~6배)+이동, 한 손가락 드래그=화면 이동. `−/+/1:1` 버튼은 두 모드 공용.
+  - 툴바: 왼쪽/오른쪽 클릭, 키보드 텍스트 입력(한글 가능)+Enter/⌫/Tab/Esc/Win/Ctrl+C/Ctrl+V/Alt+Tab/↑↓←→, 모니터 선택(2대 이상), 화질 Q30/50/70/85, 크기 50/75/100%, FPS 2/5/8/12/15, FPS·해상도 표시.
+  - 탭을 나가면 `screen.stop` → 서버 캡처 루프 정지(배터리·CPU 절약).
+- **AI 탭 — 온디바이스 Gemini Nano 비서 (에이전트 루프 + 일반 대화 + 대화 목록 + 알림 요약)**:
+  - 의존성 `com.google.mlkit:genai-prompt:1.0.0` (AICore). 상태 `AVAILABLE/DOWNLOADABLE/DOWNLOADING/UNAVAILABLE` + 모델 다운로드 진행률 + `warmup()`.
+  - **일반 대화 + PC 도구 호출 통합 루프(최대 6단계)**: 요청마다 JSON 한 단계씩(`{"thought":...,"action":{...}}` 또는 `{"final":true,"reply":...}`) 출력. 일반 질문·코딩 Q&A·번역·글쓰기·잡담은 도구 없이 자연스러운 한국어로 답하고, PC 조작이 필요할 때만 도구 호출. 실행 기록을 다음 단계 컨텍스트로 넣어 `fs.read → fs.edit → shell.exec(테스트)` 같은 연쇄 작업 수행. 단계별 카드(실행 중/완료/실패/확인 대기/취소)와 **중지** 버튼.
+  - **지연 전원 안전 파서**: 모델의 `delay_sec` 를 결정적 한국어 파서(`3시간`, `1시간 30분`, `1시간반`, `2시간30분`, `30초`, `한 시간 반`, `두 시간`, `열두 시간`, `반 시간`, `하루/이틀/사흘`, `2주`, `뒤/후/있다/지나서` …)로 항상 교차 검증해 덮어쓰고, 모호하거나("잠깐 뒤", "몇 분 후", "내일", "아침 8시", "한 달", "삼십 분", "1.5시간") 계산 불가한 양(오버플로 포함)이면 즉시 실행하지 않고 되묻습니다. 명시적인 0(`0초 뒤`)만 즉시(0초) 예약으로 처리합니다. 확인 카드/다이얼로그에 동작·정확한 지연(`3시간 (10,800초)`), 예정 시각(`HH:mm:ss 예정`) 표시.
+  - **자율성 모드**: `안전(기본)` — 읽기/조회/볼륨/미디어/클립보드/마우스·키보드/알림 자동, 전원·파일 쓰기/수정·셸·앱 실행·삭제·프로세스 종료 확인. `개발자 자동` — 쓰기/수정/셸/실행 자동, 전원·삭제·프로세스 종료만 확인.
+  - **대화 목록(스레드)** — 로컬 JSON 파일(`filesDir/conversations.json`)에만 저장(외부 전송 없음, 최근 30개·스레드당 200턴·단계 출력 600자 상한). AI 탭 헤더의 **대화 목록 / 새 대화** 버튼, 목록 시트에 제목·메시지 수·마지막 시각·삭제. 첫 응답이 끝나면 Gemini Nano로 **16자 이내 한국어 제목**을 자동 요약(따옴표·구두점·라벨 제거, 실패/미지원 시 첫 질문 앞 16자 폴백).
+  - **동적 추천 질문 칩** — 입력창 위 칩을 상황(텔레메트리·예약 전원·최근 명령/결과·시간대 아침/낮/저녁/밤/새벽·알림 수)에 맞춰 Gemini Nano가 JSON 배열(최대 4개, 각 20자)로 생성. 갱신 트리거는 AI 탭 진입·명령 완료·큰 상태 변화(쿨다운 90초)·`추천 새로고침` 버튼(2초)이며 미지원/실패 시 스마트 로컬 폴백(`음소거 풀어줘`, `프로세스 상위 목록 보여줘`, `전원 예약 취소해줘`, `방금 온 알림 정리해줘` 등).
+  - **기기 알림 수집·요약 (`NotificationListenerService`)** — `RemoteNotificationListener` 가 게시된 알림을 **기기 메모리 링버퍼 최대 150건**에만 보관(그룹 요약·진행 중·포그라운드 알림 제외, 30초 내 동일 내용 병합). 외부 전송 없음, `알림 기록 지우기` 버튼 제공. AI 탭·설정 탭의 **알림 접근 권한 켜기** 버튼이 `ACTION_NOTIFICATION_LISTENER_SETTINGS` 를 엽니다. 로컬 도구 `notifications.list`/`notifications.summarize` 로 앱 별칭(`카톡/카카오톡→com.kakao.talk`, `디코/디스코드→com.discord`, `인스타→com.instagram.android`, `문자/메시지→메시징 앱`, `메일/지메일→Gmail 등`, `유튜브→com.google.android.youtube`, `텔레그램/밴드/네이버/토스/쿠팡/스팀`) 또는 앱 라벨 부분 일치로 필터링한 알림을 컨텍스트로 넣어 Gemini Nano가 요약(미지원 시 깔끔한 최근 목록 반환).
+- **설정 탭**: 업데이트 카드(현재 `v3.0.0`, 저장소, 확인, 변경 사항, 다운로드 및 설치 + 진행률, `알 수 없는 앱 설치` 권한 안내), 알림 접근 카드, 정보(앱/서버 버전·OS·주소).
+
+#### Android 빌드
+
+요구: JDK 17, Android SDK Platform 35 + Build-Tools 35 (`ANDROID_HOME` 또는 `android/local.properties` 의 `sdk.dir`).
+
+```bash
+cd android
+./gradlew :app:testDebugUnitTest :app:assembleRelease
+# 산출물: app/build/outputs/apk/release/app-release.apk
+```
+
+- **서명(공개 저장소 — 키/비밀번호 커밋 금지)**: `android/app/build.gradle.kts` 는 환경변수 `KEYSTORE_PATH` / `KEYSTORE_PASSWORD` / `KEY_ALIAS` / `KEY_PASSWORD` 또는 추적하지 않는 `android/keystore.properties`(`storeFile`, `storePassword`, `keyAlias`, `keyPassword`)에서 서명 정보를 읽습니다. 둘 다 없으면 **디버그 서명으로 폴백**해 `assembleRelease` 가 항상 설치 가능한 APK 를 만듭니다. `.jks`·`.keystore`·`keystore.properties`·`local.properties` 는 `.gitignore` 로 제외됩니다.
+  - GitHub Actions Secrets: `KEYSTORE_BASE64`(jks 를 base64 로 인코딩), `KEYSTORE_PASSWORD`, `KEY_ALIAS`, `KEY_PASSWORD` 를 설정하면 릴리스 워크플로가 그 키로 서명합니다. 없으면 자동으로 디버그 서명으로 폴백합니다.
+  - 로컬 서명 릴리스 빌드 예: `KEYSTORE_PATH=$PWD/pcremote-release.jks KEYSTORE_PASSWORD=... KEY_ALIAS=pcremote KEY_PASSWORD=... ./gradlew :app:assembleRelease` 또는 `android/keystore.properties` 사용. `apksigner verify --print-certs` 로 v2 서명 확인.
+- R8 활성화로 `android/gradle.properties` 의 JVM 힙을 너무 낮게 잡으면 R8 이 느려집니다. 현재 파일은 샌드박스 메모리 제약에 맞춰 `-Xmx1024m` 으로 두었고, 릴리스 워크플로가 CI 러너에서 `org.gradle.jvmargs` 를 `-Xmx2560m ...` 으로 자동 치환합니다.
+- `proguard-rules.pro` 는 ML Kit GenAI/Barcode 리플렉션 전체 keep + CameraX/OkHttp/Compose 의 공개 API 및 consumer rule(AAR 내 `proguard.txt` / `META-INF/proguard/okhttp3.pro`) 확인 대한 보완 keep + org.json + 앱 JSON 모델(`net/ai/notif/update`·상태 클래스)을 유지합니다(대형 SDK 전체 `-keep class ** { *; }` 는 R8 메모리 폭주로 빌드 실패하여 피함).
+- 단위 테스트 57개: `PlannerTest`(12), `AgentPlannerTest`(13 — 일반 대화 vs 도구 호출 분기, 도구 스키마, 자율성 모드, 추천 칩, 원거리 예약 시간 오버플로), `DelayParserTest`(9 — `1시간반`/`2시간30분`/`한 시간 반`/`하루`/`2주`, `내일`·`아침 8시`·`한 달`·`삼십 분`·`1.5시간`·오버플로→Ambiguous, `0초`→Parsed(0), 모델 지연 덮어쓰기), `ConversationStoreTest`(6 — 제목 정제·서로게이트 안전 16자 절단·상한(30개/200턴)·공백 JSON), `NotificationFilterTest`(3 — 유니코드 공백 정규화·앱 별칭·필터·포맷), `QrPayloadTest`(6 — `pcremote://pair?...` 엄격 검증·퍼센트 디코딩·IPv6·v2/v3 바이너리 프레임 헤더·업데이트 파싱), `ScreenTouchTest`(8 — 멀티모니터 직접 터치 좌표 매핑·레거시 폴백·VirtualDesktop/MonitorInfo 파싱).
+
+#### 실기기(갤럭시 S26 울트라 / Windows PC) 첫 실행 확인 체크리스트
+
+이 Linux 샌드박스에서 **실제 실행으로 검증하지 못한** 항목:
+
+1. **Windows 화면 캡처(GDI)** — 멀티 모니터 목록/인덱스 선택, 스케일·화질별 프레임, 화면 변경이 없을 때 프레임 스킵 동작, 고해상도에서의 FPS/CPU.
+2. **Windows 마우스/키보드 SendInput** — 다중 모니터 직접 터치 매핑(클라이언트 계산·`mouse.move{monitor}` 서버 변환)은 순수 함수 단위 테스트로만 검증됨. 실제 `SendInput` 절대좌표가 음수 원점·서로 다른 DPI 모니터에서 정확한지, 한글 `key.type` 이 실제 앱(메모장·카카오톡 PC 등)에 입력되는지, `Ctrl+Shift+Esc`/`Alt+Tab`/`Win+D` 같은 조합.
+3. **Windows 지연 전원** — `power.restart/shutdown` 이 `shutdown /t <delay_sec>` 로 실제 예약되는지(관리자 권한 불필요), `power.cancel` 이 `shutdown /a` 로 취소되는지, `power.lock/sleep` 지연 내부 타이머.
+4. **Windows `update.apply`** — 실행 중 exe 교체(`.old` → 새 exe → 새 프로세스 → 종료, 재시작 후 `.old` 삭제). 서명/백신 정책에 따라 이름 변경이 막히면 `replace_failed` 메시지를 반환하고 원래 파일로 복구합니다.
+5. **CameraX + ML Kit QR 스캔** — 카메라 권한 요청/거부 흐름, 터미널 QR 실제 인식(QR 밀도·거리).
+6. **R8 적용 릴리스 APK** — R8 빌드·서명 검증은 완료했지만 실기기에서 ML Kit GenAI(모델 다운로드·생성)·Barcode·CameraX 가 축소 빌드에서도 정상 동작하는지(리플렉션 크래시가 나면 `proguard-rules.pro` 에 해당 클래스 keep 추가).
+7. **알림 접근(NotificationListenerService)** — 권한 켜기 후 카톡/디코 알림이 실제로 링버퍼에 잡히는지(Android 13+ 에서 "제한된 설정" 안내가 나오면 허용 필요), 잠금 화면 알림의 민감 정보 노출 여부.
+8. **Gemini Nano 에이전트 루프 품질** — 6단계 도구 연쇄가 실제 모델에서 잘 동작하는지, 일반 대화와 도구 호출 분기, 제목 요약·추천 칩 JSON 준수율(실패 시 로컬 폴백 동작).
+9. **자동 업데이트 저장소** — 기본 `Koharu81/pc-iot-remote` 는 공개이며 `v3.0.0` 릴리스(`pc-iot-remote.exe`, `pc-iot-remote.apk`, `SHA256SUMS.txt`)가 게시되어 있습니다. `--check-update` 로 API 응답 파싱을 확인했지만, Windows 에서의 실제 `update.apply`(exe 자기 교체)와 앱의 설정 탭 업데이트 다운로드·설치는 실기기에서 확인이 필요합니다.
+10. **`알 수 없는 앱 설치` 권한** — 설정으로 이동해 허용 후 설치 화면(FileProvider URI)이 정상적으로 뜨는지.
+11. **최초 실행 시 Windows 방화벽 허용**과 폰·PC 같은 Wi‑Fi(LAN) 여부.
+
+### 알려진 제한
+
+- 화면 캡처·마우스/키보드·전원·볼륨·미디어·클립보드는 Windows 전용(다른 OS 에서는 `unsupported`).
+- 안드로이드 앱은 `aapt2`/R8 산출물에 ARM ABI 만 포함(에뮬레이터 x86 은 릴리스 APK 에서 미지원).
+- 업데이트 확인은 GitHub API 비인증 요청(시간당 60회 한도) — 앱은 6시간에 한 번 자동 확인.
+- 서로 다른 스트림 설정의 뷰어가 동시에 여러 명이면 설정 그룹별로 순차 캡처하므로 각 그룹의 실효 FPS 가 낮아질 수 있습니다(일반적 폰 1대 사용에서는 영향 없음).
+
+### v3.0.0 변경 사항 (버그 수정)
+
+- **멀티모니터 직접 터치 좌표**: v3 프레임 헤더(46바이트, `origin_x/origin_y/monitor_width/monitor_height`)와 `screen.monitors`/`screen.start` 의 `virtual_desktop` 을 추가하고, Android(`ScreenTouch`)·PWA 가 가상 데스크톱 기준 정규화 좌표를 계산해 `mouse.move` 로 보내도록 수정(0,0 원점 가정 제거). 구 v2 30바이트 헤더도 호환.
+- **뷰어별 독립 스트림 설정 / 안정적인 상태**: 전역 공유 설정을 연결별 `ScreenConfig` 로 교체, 설정 그룹별 캡처·diff·seq 트래커 분리, `screen.config`/`screen.stop`/연결 종료가 다른 뷰어에 영향 없음, 비뷰어에게 `screen_error` 토스트 안 감, 전체 설정 경계 클램프(fps/quality/scale/monitor) 단위 테스트 보강.
+- **Rust UTF-8 경계 안전 절단**: `shell.exec` 출력이 바이트 상한에서 MB 문자를 반쯤 자를 때 깨진 U+FFFD 를 내던 문제를 수정(미완성 꼬리 시퀀스만 제거, 중간의 진짜 비 UTF-8 은 lossy 유지), 잘림 판정도 보정. `fs.read` 의 EOF 이후 `end_line` 이 `start_line` 보다 작아지던 문제 수정.
+- **DelayParser 엣지케이스**: 띄어쓰기 없는 `1시간반`/`2시간30분`, `0초`(즉시 0초 예약) 처리, `내일`/`모레`/`오늘`/`아침`/`8시`/`한 달` 같은 시각·달력 표현은 즉시 실행이 아니라 `Ambiguous`, 거대 숫자·오버플로·사이노 한국어 수사(`삼십 분`)·소수(`1.5시간`)·잘못된 `반 분` 도 `Ambiguous`, `사흘`~`열흘`·`2주` 지원.
+- **AgentPlanner / 상태 파싱**: 예약 시간 표시의 `roundToInt` 오버플로 → `roundToLong`, `mouse.move{monitor,x,y}` 계획 지원 및 범위 검증.
+- **ConversationStore**: 제목·메시지 절단이 이모지 서로게이트 쌍을 깨지 않게 안전 절단, 로드 시에도 대화 30개·턴 200개 상한 적용, 공백/빈 JSON 방어.
+- **NotificationFilter**: 유니코드 공백( NBSP·전각 공백 등) 정규화, `formatList(items, max≤0)` 예외 방지.
+- **QrPayload**: `pcremote://pair` 정확한 액션만 허용(`pairing` 등 거부), 쿼리 값 퍼센트 디코딩, IPv6 대괄호 뒤 잘못된 포트 거부, `#fragment` 제거.
+- **R8 ProGuard keep 규칙**: ML Kit GenAI/Barcode 전체 keep + CameraX/OkHttp/Compose 공개 API·consumer rule 보완 + org.json + 앱 JSON 모델 keep, 메타데이터 속성 keep. R8 릴리스 빌드 성공 확인.
+- **빌드/보안 위생**: `build.gradle.kts` 하드코딩 키스토어 비밀번호 제거(환경변수/추적 안 되는 `keystore.properties`, 미설정 시 디버그 서명 폴백), 릴리스 워크플로가 GitHub Actions Secrets 로 서명, 강화된 `.gitignore`, Rust 컴파일러 경고 0개.

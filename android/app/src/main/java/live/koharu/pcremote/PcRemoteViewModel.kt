@@ -1,0 +1,1395 @@
+package live.koharu.pcremote
+
+import android.app.Application
+import android.content.Context
+import android.graphics.BitmapFactory
+import android.os.SystemClock
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.google.mlkit.genai.common.DownloadStatus
+import live.koharu.pcremote.ai.AiPlanner
+import live.koharu.pcremote.ai.AiStatus
+import live.koharu.pcremote.ai.AutonomyMode
+import live.koharu.pcremote.ai.ChatTurn
+import live.koharu.pcremote.ai.Conversation
+import live.koharu.pcremote.ai.ConversationStore
+import live.koharu.pcremote.ai.DelayParser
+import live.koharu.pcremote.ai.LocalAi
+import live.koharu.pcremote.ai.PlannedAction
+import live.koharu.pcremote.ai.StepExchange
+import live.koharu.pcremote.ai.StepLog
+import live.koharu.pcremote.ai.localStatusSummary
+import live.koharu.pcremote.net.AuthResult
+import live.koharu.pcremote.net.CmdResult
+import live.koharu.pcremote.net.ConnState
+import live.koharu.pcremote.net.MonitorInfo
+import live.koharu.pcremote.net.PairPayload
+import live.koharu.pcremote.net.RemoteClient
+import live.koharu.pcremote.net.ScheduledActionInfo
+import live.koharu.pcremote.net.ScreenConfig
+import live.koharu.pcremote.net.ScreenFrameData
+import live.koharu.pcremote.net.ScreenTouch
+import live.koharu.pcremote.net.Telemetry
+import live.koharu.pcremote.net.VirtualDesktop
+import live.koharu.pcremote.net.optStringOrNull
+import live.koharu.pcremote.notif.NotificationAccess
+import live.koharu.pcremote.notif.NotificationFilter
+import live.koharu.pcremote.notif.NotificationStore
+import live.koharu.pcremote.notif.RemoteNotificationListener
+import live.koharu.pcremote.update.UpdateInfo
+import live.koharu.pcremote.update.UpdateManager
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.io.File
+import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.roundToInt
+
+data class ExecutedAction(val label: String, val ok: Boolean, val message: String)
+
+enum class TouchMode { TOUCHPAD, DIRECT }
+
+data class ScreenUi(
+    val viewing: Boolean = false,
+    val starting: Boolean = false,
+    val config: ScreenConfig = ScreenConfig(),
+    val monitors: List<MonitorInfo> = emptyList(),
+    /** Virtual desktop bounds (all monitors) for direct-touch coordinate mapping. */
+    val desktop: VirtualDesktop? = null,
+    val width: Int = 0,
+    val height: Int = 0,
+    // Metadata of the latest frame: captured monitor origin + full (unscaled) monitor size.
+    val originX: Int = 0,
+    val originY: Int = 0,
+    val monitorWidth: Int = 0,
+    val monitorHeight: Int = 0,
+    val legacyFrame: Boolean = false,
+    val fps: Int = 0,
+    val lastFrameBytes: Int = 0,
+    val mode: TouchMode = TouchMode.TOUCHPAD,
+    val error: String? = null,
+    val supported: Boolean = true,
+)
+
+data class UpdateUi(
+    val repo: String = UpdateManager.DEFAULT_REPO,
+    val currentVersion: String = BuildConfig.VERSION_NAME,
+    val checking: Boolean = false,
+    val info: UpdateInfo? = null,
+    val error: String? = null,
+    val downloading: Boolean = false,
+    val progress: Float? = null,
+    val installing: Boolean = false,
+    val notice: String? = null,
+)
+
+data class UiState(
+    val serverUrl: String = "",
+    val pin: String = "",
+    val connState: ConnState = ConnState.DISCONNECTED,
+    val authenticated: Boolean = false,
+    val everConnected: Boolean = false,
+    val hostname: String? = null,
+    val osLabel: String? = null,
+    val serverVersion: String? = null,
+    val features: Set<String> = emptySet(),
+    val latencyMs: Long? = null,
+    val telemetry: Telemetry? = null,
+    val lastTelemetryAt: Long = 0L,
+    val stale: Boolean = false,
+    val scheduled: List<ScheduledActionInfo> = emptyList(),
+    val authError: String? = null,
+    // --- on-device Gemini Nano ---
+    val aiStatus: AiStatus = AiStatus.Unknown,
+    val aiModelName: String? = null,
+    val aiDownloadProgress: Float? = null,
+    val aiBusy: Boolean = false,
+    val aiInput: String = "",
+    val aiError: String? = null,
+    val autonomy: AutonomyMode = AutonomyMode.SAFE,
+    // --- conversations ---
+    val conversations: List<Conversation> = emptyList(),
+    val activeConversationId: String? = null,
+    val aiRunningSteps: List<StepLog> = emptyList(),
+    val pendingAction: PlannedAction? = null,
+    val suggestions: List<String> = emptyList(),
+    val suggestionsLoading: Boolean = false,
+    // --- notifications (local, on-device) ---
+    val notificationsGranted: Boolean = false,
+    val notificationsConnected: Boolean = false,
+    val notificationCount: Int = 0,
+    // --- update / settings ---
+    val update: UpdateUi = UpdateUi(),
+    // --- QR pairing ---
+    val showQrScanner: Boolean = false,
+    // --- transient toast ---
+    val message: String? = null,
+)
+
+private data class ToolOutcome(val ok: Boolean, val display: String, val forModel: String)
+
+class PcRemoteViewModel(app: Application) : AndroidViewModel(app) {
+
+    private val prefs = app.getSharedPreferences("pc_remote_prefs", Context.MODE_PRIVATE)
+    private val ai = LocalAi()
+    private val convStore = ConversationStore(File(app.filesDir, "conversations.json"))
+
+    private val _ui = MutableStateFlow(
+        UiState(
+            serverUrl = prefs.getString("server_url", "") ?: "",
+            pin = prefs.getString("pin", "") ?: "",
+            autonomy = AutonomyMode.fromKey(prefs.getString("autonomy", AutonomyMode.SAFE.key)),
+            update = UpdateUi(repo = prefs.getString("update_repo", UpdateManager.DEFAULT_REPO) ?: UpdateManager.DEFAULT_REPO),
+            conversations = emptyList(),
+        )
+    )
+    val ui: StateFlow<UiState> = _ui.asStateFlow()
+
+    // Screen state is kept in separate flows so a 10 fps frame stream does not
+    // recompose the whole app (only the screen tab collects these).
+    private val _screen = MutableStateFlow(ScreenUi())
+    val screen: StateFlow<ScreenUi> = _screen.asStateFlow()
+    private val _frame = MutableStateFlow<ImageBitmap?>(null)
+    val frame: StateFlow<ImageBitmap?> = _frame.asStateFlow()
+
+    private val frameChannel = Channel<ScreenFrameData>(Channel.CONFLATED)
+    private val frameTimes = ArrayDeque<Long>()
+
+    private var aiJob: Job? = null
+    private var pendingDecision: CompletableDeferred<Boolean>? = null
+    private var suggestionJob: Job? = null
+    private var lastSuggestionAt = 0L
+    private var lastBigChangeAt = 0L
+    private var lastRunSummary = ""
+    private var aiTabVisible = false
+    private var silentUpdateChecked = false
+    private var turnSeq = 1L
+
+    // touchpad relative-move accumulator (16 ms send throttle)
+    private var relAccX = 0f
+    private var relAccY = 0f
+    private var lastRelSent = 0L
+
+    private val client = RemoteClient(object : RemoteClient.Listener {
+        override fun onState(state: ConnState, detail: String?) {
+            _ui.update { it.copy(connState = state) }
+            if (state == ConnState.DISCONNECTED && _screen.value.viewing) resetScreenUi()
+        }
+
+        override fun onAuth(result: AuthResult) {
+            if (result.ok) {
+                prefs.edit()
+                    .putString("server_url", _ui.value.serverUrl.trim())
+                    .putString("pin", _ui.value.pin.trim())
+                    .apply()
+                val features = HashSet<String>()
+                result.features?.let { f ->
+                    val keys = f.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        if (f.optBoolean(k, false)) features.add(k)
+                    }
+                }
+                _ui.update {
+                    it.copy(
+                        authenticated = true,
+                        everConnected = true,
+                        authError = null,
+                        hostname = result.hostname?.takeIf { h -> h.isNotEmpty() } ?: it.hostname,
+                        osLabel = result.osLabel,
+                        serverVersion = result.version,
+                        features = features,
+                        update = it.update.copy(
+                            // use the server's configured repo only when the user has no local override
+                            repo = if (prefs.contains("update_repo")) it.update.repo
+                            else (result.updateRepo?.takeIf { r -> UpdateManager.isValidRepo(r) } ?: it.update.repo),
+                        ),
+                    )
+                }
+                _screen.update { it.copy(supported = "screen" in features) }
+                maybeSilentUpdateCheck()
+            } else {
+                _ui.update {
+                    it.copy(
+                        authenticated = false,
+                        authError = result.error ?: "인증에 실패했습니다.",
+                    )
+                }
+            }
+        }
+
+        override fun onTelemetry(t: Telemetry) {
+            val prev = _ui.value.telemetry
+            val scheduledChanged = prev?.scheduled?.map { it.id } != t.scheduled.map { it.id }
+            _ui.update {
+                it.copy(
+                    telemetry = t,
+                    lastTelemetryAt = System.currentTimeMillis(),
+                    stale = false,
+                    hostname = t.hostname.ifEmpty { it.hostname },
+                    scheduled = t.scheduled,
+                )
+            }
+            if (prev != null && !_ui.value.aiBusy) {
+                val big = abs(t.cpu.percent - prev.cpu.percent) >= 15.0 ||
+                    abs(t.ram.percent - prev.ram.percent) >= 10.0 ||
+                    scheduledChanged ||
+                    (t.volume != null && prev.volume != null && (t.volume.muted != prev.volume.muted || abs(t.volume.level - prev.volume.level) >= 20))
+                if (big) {
+                    val now = SystemClock.elapsedRealtime()
+                    if (now - lastBigChangeAt >= 120_000L) {
+                        lastBigChangeAt = now
+                        if (aiTabVisible) scheduleSuggestions("telemetry", force = false)
+                    }
+                }
+            }
+        }
+
+        override fun onPong(rttMs: Long) {
+            _ui.update { it.copy(latencyMs = rttMs) }
+        }
+
+        override fun onScheduled(actions: List<ScheduledActionInfo>) {
+            _ui.update { it.copy(scheduled = actions) }
+        }
+
+        override fun onScheduledExecuted(id: String, action: String, ok: Boolean, message: String?) {
+            val label = powerLabel(action)
+            toast(if (ok) "${label} 예약을 실행했습니다." else "${label} 예약 실패: ${message ?: "알 수 없는 오류"}")
+        }
+
+        override fun onFrame(frame: ScreenFrameData) {
+            if (!_screen.value.viewing) return
+            frameChannel.trySend(frame)
+        }
+
+        override fun onScreenError(message: String) {
+            resetScreenUi()
+            _screen.update { it.copy(error = message) }
+            toast(message)
+        }
+    })
+
+    init {
+        _ui.update { it.copy(conversations = convStore.load().sortedByDescending { c -> c.updatedAt }) }
+        refreshNotificationState()
+        // Decode screen frames off the main thread, one at a time (latest wins).
+        viewModelScope.launch(Dispatchers.Default) {
+            for (f in frameChannel) {
+                if (!_screen.value.viewing) continue
+                val bmp = runCatching { BitmapFactory.decodeByteArray(f.jpeg, 0, f.jpeg.size) }.getOrNull() ?: continue
+                val now = SystemClock.elapsedRealtime()
+                withContext(Dispatchers.Main) {
+                    if (!_screen.value.viewing) return@withContext
+                    _frame.value = bmp.asImageBitmap()
+                    frameTimes.addLast(now)
+                    while (frameTimes.isNotEmpty() && now - frameTimes.first() > 1000L) frameTimes.removeFirst()
+                    _screen.update {
+                        it.copy(
+                            width = f.width,
+                            height = f.height,
+                            fps = frameTimes.size,
+                            lastFrameBytes = f.jpeg.size,
+                            originX = f.originX,
+                            originY = f.originY,
+                            monitorWidth = f.monitorWidth,
+                            monitorHeight = f.monitorHeight,
+                            legacyFrame = f.legacy,
+                        )
+                    }
+                }
+            }
+        }
+        // Slow FPS decay when the desktop stops changing (server skips identical frames).
+        viewModelScope.launch {
+            while (isActive) {
+                delay(1000)
+                if (_screen.value.viewing) {
+                    val now = SystemClock.elapsedRealtime()
+                    val alive = frameTimes.count { now - it <= 1000L }
+                    if (alive != _screen.value.fps) _screen.update { it.copy(fps = alive) }
+                }
+                val s = _ui.value
+                if (s.authenticated && s.lastTelemetryAt > 0) {
+                    val stale = System.currentTimeMillis() - s.lastTelemetryAt > 4000
+                    if (stale != s.stale) _ui.update { it.copy(stale = stale) }
+                }
+            }
+        }
+        // Notification ring-buffer listener (in-memory only).
+        NotificationStore.addListener {
+            viewModelScope.launch(Dispatchers.Main) {
+                _ui.update { it.copy(notificationCount = NotificationStore.count(), notificationsGranted = NotificationAccess.isEnabled(app)) }
+            }
+        }
+        val s = _ui.value
+        if (s.serverUrl.isNotBlank() && s.pin.isNotBlank()) {
+            client.connect(s.serverUrl, s.pin)
+        }
+        refreshAiStatus()
+    }
+
+    // ------------------------------------------------------------ connection
+    fun onServerUrlChange(value: String) {
+        _ui.update { it.copy(serverUrl = value) }
+    }
+
+    fun onPinChange(value: String) {
+        val digits = value.filter { it.isDigit() }.take(12)
+        _ui.update { it.copy(pin = digits) }
+    }
+
+    fun connect() {
+        val s = _ui.value
+        if (s.serverUrl.isBlank()) {
+            _ui.update { it.copy(authError = "PC 주소를 입력하세요. 예: 192.168.0.12:8765") }
+            return
+        }
+        if (s.pin.isBlank()) {
+            _ui.update { it.copy(authError = "PIN을 입력하세요.") }
+            return
+        }
+        _ui.update { it.copy(authError = null, authenticated = false) }
+        client.connect(s.serverUrl, s.pin.trim())
+    }
+
+    fun logout() {
+        prefs.edit().remove("pin").apply()
+        stopAi()
+        stopScreen()
+        client.disconnect()
+        _ui.update {
+            it.copy(
+                pin = "",
+                authenticated = false,
+                connState = ConnState.DISCONNECTED,
+                authError = null,
+                telemetry = null,
+                latencyMs = null,
+                stale = false,
+                scheduled = emptyList(),
+                features = emptySet(),
+            )
+        }
+    }
+
+    // ------------------------------------------------------------ QR pairing
+    fun openQrScanner() {
+        _ui.update { it.copy(showQrScanner = true) }
+    }
+
+    fun closeQrScanner() {
+        _ui.update { it.copy(showQrScanner = false) }
+    }
+
+    fun onQrParsed(payload: PairPayload) {
+        val address = payload.serverAddress
+        prefs.edit().putString("server_url", address).putString("pin", payload.pin).apply()
+        _ui.update {
+            it.copy(
+                showQrScanner = false,
+                serverUrl = address,
+                pin = payload.pin,
+                authError = null,
+                authenticated = false,
+            )
+        }
+        toast("QR 인식: $address 연결 중…")
+        client.connect(address, payload.pin)
+    }
+
+    // ------------------------------------------------------------ helpers
+    private fun toast(msg: String) {
+        _ui.update { it.copy(message = msg) }
+        viewModelScope.launch {
+            delay(2600)
+            _ui.update { if (it.message == msg) it.copy(message = null) else it }
+        }
+    }
+
+    fun consumeMessage() {
+        _ui.update { it.copy(message = null) }
+    }
+
+    private fun applyVolume(res: CmdResult) {
+        val vol = res.volume() ?: return
+        _ui.update { s ->
+            val t = s.telemetry ?: return@update s
+            s.copy(telemetry = t.copy(volume = vol))
+        }
+    }
+
+    private fun launchCommand(
+        cmd: String,
+        args: JSONObject = JSONObject(),
+        timeoutMs: Long = 8000L,
+        onOk: (CmdResult) -> Unit = {},
+    ) {
+        viewModelScope.launch {
+            val res = client.sendCommand(cmd, args, timeoutMs)
+            if (res.ok) onOk(res) else toast(res.error ?: "명령이 실패했습니다.")
+        }
+    }
+
+    fun setVolume(level: Int) {
+        val v = level.coerceIn(0, 100)
+        launchCommand("volume.set", JSONObject().put("value", v)) { applyVolume(it) }
+    }
+
+    fun stepVolume(delta: Int) {
+        launchCommand("volume.step", JSONObject().put("delta", delta)) { applyVolume(it) }
+    }
+
+    fun toggleMute() {
+        launchCommand("volume.mute_toggle") { applyVolume(it) }
+    }
+
+    fun media(key: String) {
+        val label = when (key) {
+            "play_pause" -> "재생/일시정지"
+            "prev" -> "이전 트랙"
+            "next" -> "다음 트랙"
+            else -> key
+        }
+        launchCommand("media.$key") { toast("$label 전송") }
+    }
+
+    private fun powerLabel(action: String): String = when (action) {
+        "lock" -> "잠금"
+        "sleep" -> "절전"
+        "restart" -> "재시작"
+        "shutdown" -> "종료"
+        else -> action
+    }
+
+    /** Manual power action. [delaySec] is always sent so the server never guesses. */
+    fun power(action: String, confirmed: Boolean, delaySec: Long? = null) {
+        val args = JSONObject()
+        if (confirmed) args.put("confirm", true)
+        if (action != "cancel" && action != "status" && delaySec != null) args.put("delay_sec", delaySec)
+        launchCommand("power.$action", args) { res ->
+            val data = res.data
+            if (action == "cancel") {
+                toast("예약된 전원 작업을 취소했습니다.")
+            } else if (data != null && data.optBoolean("scheduled", false)) {
+                val sec = data.optLong("delay_sec", delaySec ?: 0L)
+                val at = data.optDouble("execute_at_unix", 0.0)
+                val clock = if (at > 0.0) " (${AiPlanner.executionTimeText(0L, (at * 1000).toLong()).removeSuffix(" 예정")} 예정)" else ""
+                toast("${powerLabel(action)} 예약: ${DelayParser.formatDuration(sec)} 뒤$clock")
+            } else {
+                val done = when (action) {
+                    "lock" -> "화면을 잠갔습니다."
+                    "sleep" -> "절전 모드로 전환했습니다."
+                    else -> "완료"
+                }
+                toast(done)
+            }
+        }
+    }
+
+    fun sendClipboard(text: String): Boolean {
+        if (text.isBlank()) {
+            toast("보낼 텍스트를 입력하세요.")
+            return false
+        }
+        launchCommand("clipboard.set", JSONObject().put("text", text)) { res ->
+            toast("PC 클립보드에 복사했습니다 (${res.data?.optInt("length") ?: text.length}자)")
+        }
+        return true
+    }
+
+    // ------------------------------------------------------------ remote screen
+    fun startScreen() {
+        val s = _ui.value
+        if (!s.authenticated) {
+            toast("PC와 연결되어 있지 않습니다.")
+            return
+        }
+        if (_screen.value.starting || _screen.value.viewing) return
+        _screen.update { it.copy(starting = true, error = null) }
+        viewModelScope.launch {
+            val res = client.sendCommand("screen.start", _screen.value.config.toArgs(), 10_000L)
+            if (res.ok) {
+                val data = res.data
+                val monitors = MonitorInfo.parseList(data?.optJSONArray("monitors"))
+                val cfg = ScreenConfig.parse(data?.optJSONObject("config"))
+                val desktop = VirtualDesktop.parse(data?.optJSONObject("virtual_desktop"))
+                frameTimes.clear()
+                _screen.update {
+                    it.copy(
+                        viewing = true,
+                        starting = false,
+                        monitors = monitors,
+                        desktop = desktop,
+                        config = cfg,
+                        error = null,
+                        fps = 0,
+                        width = 0,
+                        height = 0,
+                        originX = 0,
+                        originY = 0,
+                        monitorWidth = 0,
+                        monitorHeight = 0,
+                        legacyFrame = false,
+                    )
+                }
+            } else {
+                _screen.update { it.copy(starting = false, viewing = false, error = res.error ?: "화면을 시작하지 못했습니다.") }
+                toast(res.error ?: "화면을 시작하지 못했습니다.")
+            }
+        }
+    }
+
+    fun stopScreen() {
+        if (!_screen.value.viewing && !_screen.value.starting) return
+        val wasViewing = _screen.value.viewing
+        resetScreenUi()
+        if (wasViewing && client.isAuthenticated()) {
+            viewModelScope.launch { client.sendCommand("screen.stop", JSONObject(), 4000L) }
+        }
+    }
+
+    private fun resetScreenUi() {
+        frameTimes.clear()
+        _frame.value = null
+        _screen.update {
+            it.copy(
+                viewing = false,
+                starting = false,
+                fps = 0,
+                width = 0,
+                height = 0,
+                originX = 0,
+                originY = 0,
+                monitorWidth = 0,
+                monitorHeight = 0,
+                legacyFrame = false,
+                desktop = null,
+            )
+        }
+    }
+
+    fun updateScreenConfig(cfg: ScreenConfig) {
+        _screen.update { it.copy(config = cfg) }
+        if (_screen.value.viewing) {
+            viewModelScope.launch {
+                val res = client.sendCommand("screen.config", cfg.toArgs())
+                if (!res.ok) toast(res.error ?: "화면 설정을 바꾸지 못했습니다.")
+            }
+        }
+    }
+
+    fun setTouchMode(mode: TouchMode) {
+        _screen.update { it.copy(mode = mode) }
+    }
+
+    /** Relative cursor move from touchpad drag; accumulated + throttled to ~60 Hz. */
+    fun screenMoveRel(dx: Float, dy: Float) {
+        relAccX += dx
+        relAccY += dy
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastRelSent < 16L) return
+        val ix = relAccX.roundToInt()
+        val iy = relAccY.roundToInt()
+        if (ix == 0 && iy == 0) return
+        relAccX -= ix
+        relAccY -= iy
+        lastRelSent = now
+        fire("mouse.move", JSONObject().put("dx", ix.coerceIn(-4000, 4000)).put("dy", iy.coerceIn(-4000, 4000)))
+    }
+
+    fun screenClick(button: String = "left", double: Boolean = false) {
+        val args = JSONObject().put("button", button)
+        if (double) args.put("double", true)
+        fire("mouse.click", args)
+    }
+
+    fun screenClickAt(nx: Float, ny: Float) {
+        val s = _screen.value
+        // Convert the frame-normalized tap into virtual-desktop normalized coordinates
+        // using the captured monitor's origin/size (multi-monitor direct touch).
+        val (vx, vy) = ScreenTouch.toVirtualDesktop(
+            nx = nx,
+            ny = ny,
+            originX = s.originX,
+            originY = s.originY,
+            monitorWidth = s.monitorWidth,
+            monitorHeight = s.monitorHeight,
+            desktop = s.desktop,
+            legacy = s.legacyFrame,
+        )
+        viewModelScope.launch {
+            val move = client.sendCommand("mouse.move", JSONObject().put("x", vx).put("y", vy))
+            if (!move.ok) {
+                toast(move.error ?: "마우스 이동 실패")
+                return@launch
+            }
+            val click = client.sendCommand("mouse.click", JSONObject().put("button", "left"))
+            if (!click.ok) toast(click.error ?: "클릭 실패")
+        }
+    }
+
+    fun screenMouseDown(button: String = "left") = fire("mouse.down", JSONObject().put("button", button))
+    fun screenMouseUp(button: String = "left") = fire("mouse.up", JSONObject().put("button", button))
+    fun screenScroll(dy: Int, dx: Int = 0) {
+        if (dy == 0 && dx == 0) return
+        fire("mouse.scroll", JSONObject().put("dy", dy.coerceIn(-30, 30)).put("dx", dx.coerceIn(-30, 30)))
+    }
+    fun screenKeyType(text: String) {
+        if (text.isEmpty()) return
+        fire("key.type", JSONObject().put("text", text))
+    }
+    fun screenKeyPress(combo: String) = fire("key.press", JSONObject().put("combo", combo))
+
+    private fun fire(cmd: String, args: JSONObject) {
+        viewModelScope.launch {
+            val res = client.sendCommand(cmd, args)
+            if (!res.ok) toast(res.error ?: "입력 전송 실패")
+        }
+    }
+
+    // ------------------------------------------------------------ on-device AI status
+    fun refreshAiStatus() {
+        viewModelScope.launch {
+            val status = ai.checkStatus()
+            val modelName = if (status == AiStatus.Available) ai.baseModelName() else null
+            _ui.update { it.copy(aiStatus = status, aiModelName = modelName ?: it.aiModelName) }
+            if (status == AiStatus.Available) {
+                ai.warmup()
+            }
+            // Once the model becomes available, upgrade chips from local fallback to AI-generated.
+            if (status == AiStatus.Available && _ui.value.suggestions.isNotEmpty()) {
+                lastSuggestionAt = 0L
+                scheduleSuggestions("manual", force = true)
+            }
+        }
+    }
+
+    fun downloadAiModel() {
+        if (_ui.value.aiStatus != AiStatus.Downloadable) return
+        _ui.update { it.copy(aiDownloadProgress = 0f, aiStatus = AiStatus.Downloading, aiError = null) }
+        viewModelScope.launch {
+            var totalBytes = 0L
+            ai.download().collect { status ->
+                when (status) {
+                    is DownloadStatus.DownloadStarted -> totalBytes = status.bytesToDownload
+                    is DownloadStatus.DownloadProgress -> {
+                        val downloaded = status.totalBytesDownloaded
+                        val progress = if (totalBytes > 0) (downloaded.toFloat() / totalBytes).coerceIn(0f, 1f) else null
+                        _ui.update { it.copy(aiDownloadProgress = progress) }
+                    }
+                    DownloadStatus.DownloadCompleted -> {
+                        _ui.update { it.copy(aiDownloadProgress = null, aiStatus = AiStatus.Available) }
+                        refreshAiStatus()
+                    }
+                    is DownloadStatus.DownloadFailed -> {
+                        _ui.update {
+                            it.copy(
+                                aiDownloadProgress = null,
+                                aiStatus = AiStatus.Downloadable,
+                                aiError = "모델 다운로드 실패: ${status.e.message ?: "알 수 없는 오류"}",
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fun onAiInputChange(value: String) {
+        _ui.update { it.copy(aiInput = value) }
+    }
+
+    fun setAutonomy(mode: AutonomyMode) {
+        prefs.edit().putString("autonomy", mode.key).apply()
+        _ui.update { it.copy(autonomy = mode) }
+    }
+
+    /** Called when the AI tab becomes visible (or hidden) — used for chip refresh gating. */
+    fun onAiTabVisible(visible: Boolean) {
+        aiTabVisible = visible
+        if (visible) {
+            refreshNotificationState()
+            if (_ui.value.suggestions.isEmpty()) {
+                scheduleSuggestions("tab_enter", force = true)
+            } else {
+                scheduleSuggestions("tab_enter", force = false)
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ conversations
+    fun newConversation() {
+        if (_ui.value.aiBusy) stopAi()
+        _ui.update { it.copy(activeConversationId = null, pendingAction = null, aiRunningSteps = emptyList(), aiError = null) }
+        scheduleSuggestions("manual", force = true)
+    }
+
+    fun selectConversation(id: String) {
+        if (_ui.value.aiBusy) stopAi()
+        _ui.update { it.copy(activeConversationId = id, pendingAction = null, aiRunningSteps = emptyList(), aiError = null) }
+        scheduleSuggestions("manual", force = false)
+    }
+
+    fun deleteConversation(id: String) {
+        if (_ui.value.aiBusy && _ui.value.activeConversationId == id) stopAi()
+        _ui.update { s ->
+            s.copy(
+                conversations = s.conversations.filterNot { it.id == id },
+                activeConversationId = if (s.activeConversationId == id) null else s.activeConversationId,
+            )
+        }
+        saveConversations()
+    }
+
+    private fun activeConversation(): Conversation? {
+        val id = _ui.value.activeConversationId ?: return null
+        return _ui.value.conversations.firstOrNull { it.id == id }
+    }
+
+    private fun nextTurnId(): Long = System.currentTimeMillis() * 10 + (turnSeq++ % 10)
+
+    private fun appendTurn(convId: String, turn: ChatTurn) {
+        _ui.update { s ->
+            val updated = s.conversations.map { c ->
+                if (c.id == convId) c.copy(turns = c.turns + turn, updatedAt = System.currentTimeMillis())
+                else c
+            }.sortedByDescending { it.updatedAt }
+            s.copy(conversations = updated)
+        }
+    }
+
+    private fun saveConversations() {
+        val list = _ui.value.conversations
+        viewModelScope.launch(Dispatchers.IO) { convStore.save(list) }
+    }
+
+    /** Recent conversation context for the prompt (last 6 turns, truncated). */
+    private fun conversationContext(convId: String, excludeLastUserText: String? = null): String {
+        val conv = _ui.value.conversations.firstOrNull { it.id == convId } ?: return ""
+        val turns = conv.turns.toMutableList()
+        // The current user request was already appended as the last turn — drop it.
+        if (excludeLastUserText != null && turns.isNotEmpty() && turns.last().role == "user" && turns.last().text == excludeLastUserText) {
+            turns.removeAt(turns.size - 1)
+        }
+        return turns.takeLast(6).joinToString("\n") { t ->
+            val who = if (t.role == "user") "사용자" else "AI"
+            "[$who] ${t.text.replace(Regex("\\s+"), " ").take(300)}"
+        }
+    }
+
+    // ------------------------------------------------------------ AI agent loop
+    fun askAi(text: String) {
+        val q = text.trim()
+        if (q.isEmpty()) return
+        if (_ui.value.aiBusy) {
+            toast("AI가 아직 작업 중입니다. '중지'를 누르거나 끝날 때까지 기다려 주세요.")
+            return
+        }
+        val s = _ui.value
+        _ui.update { it.copy(aiInput = "", aiError = null) }
+
+        var convId = s.activeConversationId
+        if (convId == null || s.conversations.none { it.id == convId }) {
+            val now = System.currentTimeMillis()
+            val conv = Conversation(
+                id = ConversationStore.newId(),
+                title = ConversationStore.titleFromQuestion(q),
+                titleGenerated = false,
+                createdAt = now,
+                updatedAt = now,
+                turns = emptyList(),
+            )
+            convId = conv.id
+            _ui.update { it.copy(conversations = listOf(conv) + it.conversations, activeConversationId = conv.id) }
+        }
+        appendTurn(convId, ChatTurn(id = nextTurnId(), role = "user", text = q, ts = System.currentTimeMillis()))
+
+        when (s.aiStatus) {
+            is AiStatus.Available -> startAgentRun(convId, q)
+            is AiStatus.Downloadable -> appendAssistantSimple(convId, "Gemini Nano 모델이 아직 다운로드되지 않았어요. 위의 '모델 다운로드'를 먼저 눌러 주세요.")
+            is AiStatus.Downloading -> appendAssistantSimple(convId, "Gemini Nano 모델을 다운로드하는 중이에요. 완료되면 다시 물어봐 주세요.")
+            else -> handleOfflineReply(convId, q)
+        }
+    }
+
+    private fun appendAssistantSimple(convId: String, text: String) {
+        appendTurn(convId, ChatTurn(id = nextTurnId(), role = "assistant", text = text))
+        saveConversations()
+    }
+
+    /** Reply without Gemini Nano: local notifications/status still work; otherwise explain. */
+    private fun handleOfflineReply(convId: String, q: String) {
+        val notif = detectNotificationQuery(q)
+        val reply = when {
+            notif != null -> localNotificationReply(notif.first)
+            Regex("(상태|요약|cpu|램|메모리|ram|gpu|온도|업타임|사용률)", RegexOption.IGNORE_CASE).containsMatchIn(q) ->
+                "온디바이스 Gemini Nano를 지금은 쓸 수 없어서 로컬 정보만 요약했어요.\n${localStatusSummary(_ui.value.telemetry)}"
+            else -> "온디바이스 Gemini Nano(또는 다운로드된 모델)가 필요해요. 일반 대화는 모델이 준비되면 가능하고, 알림 정리와 PC 상태 요약은 지금도 돼요.\n${localStatusSummary(_ui.value.telemetry)}"
+        }
+        appendTurn(convId, ChatTurn(id = nextTurnId(), role = "assistant", text = reply))
+        saveConversations()
+        val conv = _ui.value.conversations.firstOrNull { it.id == convId }
+        if (conv != null && !conv.titleGenerated) markTitleGenerated(convId, ConversationStore.titleFromQuestion(q))
+        scheduleSuggestions("run_complete", force = false)
+    }
+
+    /** Detect "카톡 알림 요약해줘" style requests without AI. Returns (appQuery or null). */
+    private fun detectNotificationQuery(q: String): Pair<String?, Boolean>? {
+        if (!q.contains("알림")) return null
+        val wants = Regex("(요약|정리|뭐|왔|목록|보여|확인|있어|있나|알려)").containsMatchIn(q)
+        if (!wants) return null
+        val known = NotificationStore.knownApps()
+        val normalizedQ = q.replace(Regex("\\s+"), "").lowercase()
+        var appQuery: String? = null
+        for (pkg in known.keys) {
+            val label = (known[pkg] ?: "").replace(Regex("\\s+"), "").lowercase()
+            if (label.length >= 2 && normalizedQ.contains(label)) {
+                appQuery = label
+                break
+            }
+        }
+        if (appQuery == null) {
+            for (candidate in listOf(
+                "카카오톡", "카톡", "디스코드", "디코", "인스타그램", "인스타", "지메일", "메일", "이메일",
+                "문자", "메시지", "유튜브", "텔레그램", "텔레", "밴드", "네이버", "토스", "쿠팡", "스팀",
+            )) {
+                if (normalizedQ.contains(candidate)) {
+                    appQuery = candidate
+                    break
+                }
+            }
+        }
+        return appQuery to true
+    }
+
+    private fun localNotificationReply(appQuery: String?): String {
+        val packages = NotificationFilter.resolve(appQuery, NotificationStore.knownApps())
+        if (packages != null && packages.isEmpty()) {
+            return "${appQuery ?: "해당 앱"}의 알림을 찾지 못했어요. 알림 접근 권한이 켜져 있는지, 해당 앱 알림이 최근에 왔는지 확인해 주세요."
+        }
+        val items = NotificationStore.recent(packages, 20)
+        if (items.isEmpty()) {
+            val label = if (appQuery.isNullOrBlank()) "" else "$appQuery "
+            return "${label}최근 알림이 없어요."
+        }
+        val head = if (appQuery.isNullOrBlank()) "최근 알림 ${items.size}건" else "$appQuery 알림 ${items.size}건"
+        return "$head\n${NotificationFilter.formatList(items, 20)}"
+    }
+
+    private fun startAgentRun(convId: String, request: String) {
+        aiJob = viewModelScope.launch {
+            _ui.update { it.copy(aiBusy = true, aiError = null, aiRunningSteps = emptyList(), pendingAction = null) }
+            val history = ArrayList<StepExchange>()
+            val liveSteps = ArrayList<StepLog>()
+            var finalReply: String? = null
+            var cancelled = false
+            var lastActionResult = ""
+            try {
+                var stepNo = 0
+                val maxSteps = 6
+                while (stepNo < maxSteps) {
+                    stepNo++
+                    if (!isActive) break
+                    val s = _ui.value
+                    val prompt = AiPlanner.buildStepPrompt(
+                        userRequest = request,
+                        history = history,
+                        telemetry = s.telemetry,
+                        scheduled = s.scheduled,
+                        nowMillis = System.currentTimeMillis(),
+                        autonomy = s.autonomy,
+                        conversationContext = conversationContext(convId, excludeLastUserText = request),
+                    )
+                    val gen = ai.generate(prompt)
+                    if (gen.isFailure) {
+                        val err = gen.exceptionOrNull()
+                        finalReply = if (history.isEmpty()) {
+                            "Gemini Nano 응답에 실패했어요: ${err?.message ?: "알 수 없는 오류"}"
+                        } else {
+                            "도구 실행까지만 완료했어요.\n$lastActionResult"
+                        }
+                        break
+                    }
+                    val raw = gen.getOrThrow()
+                    val step = AiPlanner.parseStepResponse(raw)
+                    if (step.error != null) {
+                        // Invalid tool call → feed the error back and let the model retry.
+                        history.add(StepExchange("(잘못된 도구 호출)", "${step.error}. 허용된 도구 목록에서 골라 다시 호출하라."))
+                        continue
+                    }
+                    if (step.final || step.action == null) {
+                        finalReply = step.reply.ifBlank { "완료했습니다." }
+                        break
+                    }
+                    // Deterministic delay safety for every power command.
+                    val decision = AiPlanner.applyDelaySafetyToAction(step.action, request)
+                    if (decision.clarification != null || decision.action == null) {
+                        finalReply = decision.clarification ?: "실행할 동작을 확인하지 못했어요."
+                        break
+                    }
+                    val action = decision.action
+                    val idx = liveSteps.size + 1
+                    val delayNote = if (action.isPowerCommand() && (action.delaySec ?: 0L) > 0L) " · ${DelayParser.formatDuration(action.delaySec ?: 0L)} 뒤" else ""
+                    liveSteps.add(StepLog(idx, action.label + delayNote, action.argsSummary(), "running"))
+                    pushSteps(liveSteps)
+
+                    if (AiPlanner.requiresConfirmation(action, _ui.value.autonomy)) {
+                        liveSteps[idx - 1] = liveSteps[idx - 1].copy(status = "awaiting")
+                        pushSteps(liveSteps)
+                        _ui.update { it.copy(pendingAction = action) }
+                        val approved = awaitConfirmation()
+                        _ui.update { it.copy(pendingAction = null) }
+                        if (!approved) {
+                            liveSteps[idx - 1] = liveSteps[idx - 1].copy(status = "cancelled", output = "사용자가 취소함")
+                            pushSteps(liveSteps)
+                            finalReply = "요청을 취소했어요."
+                            break
+                        }
+                        liveSteps[idx - 1] = liveSteps[idx - 1].copy(status = "running")
+                        pushSteps(liveSteps)
+                    }
+
+                    val outcome = executeAction(action)
+                    liveSteps[idx - 1] = liveSteps[idx - 1].copy(
+                        status = if (outcome.ok) "ok" else "error",
+                        output = outcome.display.take(300),
+                    )
+                    pushSteps(liveSteps)
+                    history.add(StepExchange(toolLine(action), outcome.forModel))
+                    lastActionResult = outcome.display
+                }
+                if (finalReply == null && !cancelled) {
+                    finalReply = if (lastActionResult.isNotBlank()) "최대 ${6}단계까지 진행했어요. 마지막 결과:\n$lastActionResult"
+                    else "요청을 처리하지 못했어요. 다르게 말해 줄래요?"
+                }
+            } catch (e: CancellationException) {
+                cancelled = true
+                throw e
+            } finally {
+                withContext(NonCancellable) {
+                    if (cancelled) {
+                        for (i in liveSteps.indices) {
+                            if (liveSteps[i].status == "running" || liveSteps[i].status == "awaiting") {
+                                liveSteps[i] = liveSteps[i].copy(status = "cancelled", output = "중지됨")
+                            }
+                        }
+                        if (finalReply == null) finalReply = "작업을 중지했어요."
+                    }
+                    val replyText = finalReply ?: "완료했습니다."
+                    appendTurn(convId, ChatTurn(id = nextTurnId(), role = "assistant", text = replyText, steps = liveSteps.toList()))
+                    lastRunSummary = buildString {
+                        append("요청: ${request.take(80)} → ")
+                        append(if (liveSteps.isEmpty()) "도구 없음(일반 대화)" else liveSteps.joinToString(", ") { "${it.label}(${it.status})" })
+                    }
+                    _ui.update { it.copy(aiBusy = false, aiRunningSteps = emptyList(), pendingAction = null) }
+                    saveConversations()
+                    val conv = _ui.value.conversations.firstOrNull { it.id == convId }
+                    if (conv != null && !conv.titleGenerated) {
+                        launchTitleGeneration(convId, request, replyText)
+                    }
+                    scheduleSuggestions("run_complete", force = false)
+                    aiJob = null
+                }
+            }
+        }
+    }
+
+    private fun pushSteps(steps: List<StepLog>) {
+        _ui.update { it.copy(aiRunningSteps = steps.toList()) }
+    }
+
+    private suspend fun awaitConfirmation(): Boolean {
+        val d = CompletableDeferred<Boolean>()
+        pendingDecision = d
+        return try {
+            d.await()
+        } finally {
+            if (pendingDecision === d) pendingDecision = null
+        }
+    }
+
+    /** User pressed "실행" on the confirmation card. */
+    fun confirmPendingAiAction() {
+        pendingDecision?.complete(true)
+    }
+
+    /** User pressed "취소" on the confirmation card. */
+    fun rejectPendingAiAction() {
+        pendingDecision?.complete(false)
+    }
+
+    /** Stop button: abort the running agent loop (and reject any pending confirmation). */
+    fun stopAi() {
+        pendingDecision?.complete(false)
+        pendingDecision = null
+        aiJob?.cancel()
+    }
+
+    private fun toolLine(action: PlannedAction): String =
+        action.cmd + "(" + action.argsSummary(200) + ")"
+
+    private suspend fun executeAction(action: PlannedAction): ToolOutcome {
+        if (AiPlanner.isLocalTool(action.cmd)) return executeLocalTool(action)
+        val args = JSONObject(action.args.toString())
+        if (action.isPowerCommand() && action.cmd != "power.lock" && action.cmd != "power.cancel" && action.cmd != "power.status") {
+            args.put("confirm", true)
+        }
+        val timeout = when (action.cmd) {
+            "shell.exec" -> 135_000L
+            "update.apply", "update.check" -> 180_000L
+            "screen.capture" -> 15_000L
+            "proc.list", "proc.kill", "fs.write", "fs.edit", "fs.delete", "app.launch" -> 20_000L
+            "mouse.move", "mouse.click", "mouse.down", "mouse.up", "mouse.scroll", "key.type", "key.press" -> 8000L
+            else -> 10_000L
+        }
+        val res = client.sendCommand(action.cmd, args, timeout)
+        return if (res.ok) {
+            applyVolume(res)
+            val data = res.data
+            ToolOutcome(true, summarizeResult(action.cmd, data), modelView(action.cmd, data))
+        } else {
+            val msg = res.error ?: "명령 실패"
+            ToolOutcome(false, msg, "실패 (${res.code ?: "error"}): $msg")
+        }
+    }
+
+    private fun executeLocalTool(action: PlannedAction): ToolOutcome {
+        val appQuery = action.args.optString("app", "").trim().ifEmpty { null }.orEmpty().ifBlank { null }
+        val packages = NotificationFilter.resolve(appQuery, NotificationStore.knownApps())
+        if (packages != null && packages.isEmpty()) {
+            val msg = "${appQuery} 앱의 알림을 찾지 못했어요. 알림 접근 권한이 켜져 있는지 확인해 주세요."
+            return ToolOutcome(false, msg, msg)
+        }
+        val limit = if (action.cmd == "notifications.summarize") 25 else action.args.optInt("limit", 20).coerceIn(1, 100)
+        val items = NotificationStore.recent(packages, limit)
+        if (items.isEmpty()) {
+            val label = if (appQuery == null) "" else "$appQuery "
+            val msg = "${label}최근 알림이 없어요."
+            return ToolOutcome(true, "0건", "알림 없음: $msg")
+        }
+        val list = NotificationFilter.formatList(items, limit)
+        return if (action.cmd == "notifications.summarize") {
+            ToolOutcome(
+                true,
+                "${items.size}건 요약 준비",
+                "아래 최근 알림(${items.size}건)을 핵심만 한국어로 깔끔하게 요약해 최종 답변을 작성하라. 중요한 것 위주로 3~6줄, 광고·잡음은 생략.\n$list",
+            )
+        } else {
+            ToolOutcome(true, "${items.size}건", "최근 알림 ${items.size}건 (최신순):\n$list")
+        }
+    }
+
+    private fun summarizeResult(cmd: String, data: JSONObject?): String {
+        if (data == null) return "완료"
+        return when (cmd) {
+            "shell.exec" -> {
+                val code = data.opt("exit_code")?.toString() ?: "?"
+                val outLines = data.optString("stdout", "").lines().size
+                val timedOut = data.optBoolean("timed_out", false)
+                "exit $code · 출력 ${outLines}줄" + (if (timedOut) " · 시간 초과" else "")
+            }
+            "fs.read" -> "총 ${data.optInt("total_lines", 0)}줄 중 ${data.optInt("start_line", 0)}~${data.optInt("end_line", 0)}줄"
+            "fs.list" -> "${data.optInt("count", 0)}개 항목"
+            "proc.list" -> "${data.optInt("count", 0)}개 프로세스"
+            "fs.write" -> "${data.optInt("bytes", 0)} bytes 저장"
+            "fs.edit" -> "${data.optInt("replacements", 0)}곳 수정"
+            "screen.capture" -> "${data.optInt("width", 0)}×${data.optInt("height", 0)} JPEG ${data.optInt("bytes", 0)} bytes"
+            "update.check" -> if (data.optBoolean("available", false)) "새 버전 v${data.optString("latest")}" else "최신 버전"
+            else -> data.toString().take(160)
+        }
+    }
+
+    private fun modelView(cmd: String, data: JSONObject?): String {
+        if (data == null) return "완료 (데이터 없음)"
+        return when (cmd) {
+            "shell.exec" -> buildString {
+                append("exit_code=${data.opt("exit_code")}").append(", timed_out=${data.optBoolean("timed_out", false)}")
+                append(", duration_ms=${data.optLong("duration_ms", 0)}\nstdout:\n")
+                append(data.optString("stdout", "").take(3000))
+                val err = data.optString("stderr", "")
+                if (err.isNotBlank()) append("\nstderr:\n").append(err.take(1500))
+                if (data.optBoolean("truncated", false)) append("\n(출력이 잘렸습니다)")
+            }
+            "fs.read" -> "${data.optString("path")} (${data.optInt("start_line")}-${data.optInt("end_line")} / 총 ${data.optInt("total_lines")}줄, truncated=${data.optBoolean("truncated", false)})\n${data.optString("content", "").take(4000)}"
+            "fs.list" -> buildString {
+                append("${data.optString("path")} — ${data.optInt("count", 0)}개 항목\n")
+                val arr = data.optJSONArray("entries")
+                if (arr != null) {
+                    for (i in 0 until minOf(arr.length(), 60)) {
+                        val e = arr.optJSONObject(i) ?: continue
+                        append(if (e.optBoolean("is_dir", false)) "D " else "F ").append(e.optString("name"))
+                        if (!e.optBoolean("is_dir", false)) append(" (").append(e.optLong("size", 0)).append(" bytes)")
+                        append('\n')
+                    }
+                }
+            }
+            "proc.list" -> buildString {
+                append("${data.optInt("count", 0)}개 (메모리 순)\n")
+                val arr = data.optJSONArray("processes")
+                if (arr != null) {
+                    for (i in 0 until minOf(arr.length(), 30)) {
+                        val p = arr.optJSONObject(i) ?: continue
+                        append("pid=${p.optInt("pid")} ${p.optString("name")} cpu=${p.optDouble("cpu", 0.0)}% mem=${p.optDouble("mem_mb", 0.0)}MB\n")
+                    }
+                }
+            }
+            "screen.capture" -> "화면 캡처 ${data.optInt("width")}×${data.optInt("height")} JPEG ${data.optInt("bytes")} bytes — 이미지 자체는 텍스트 모델이 볼 수 없습니다."
+            else -> data.toString().take(2000)
+        }
+    }
+
+    // ------------------------------------------------------------ conversation titles
+    private fun markTitleGenerated(convId: String, title: String) {
+        _ui.update { s ->
+            s.copy(conversations = s.conversations.map { c ->
+                if (c.id == convId) c.copy(title = title, titleGenerated = true) else c
+            })
+        }
+        saveConversations()
+    }
+
+    private fun launchTitleGeneration(convId: String, firstQuestion: String, firstReply: String) {
+        if (_ui.value.aiStatus != AiStatus.Available) {
+            markTitleGenerated(convId, ConversationStore.titleFromQuestion(firstQuestion))
+            return
+        }
+        viewModelScope.launch {
+            val prompt = """
+                다음 대화의 제목을 한국어 16자 이내 한 줄로 만들어라.
+                따옴표, 마침표, 설명, 이모지 없이 제목만 출력하라.
+
+                [사용자] ${firstQuestion.take(300)}
+                [AI] ${firstReply.take(300)}
+            """.trimIndent()
+            val raw = ai.generate(prompt).getOrNull().orEmpty()
+            val title = ConversationStore.sanitizeTitle(raw, firstQuestion)
+            markTitleGenerated(convId, title)
+        }
+    }
+
+    // ------------------------------------------------------------ dynamic suggestion chips
+    fun refreshSuggestions() {
+        lastSuggestionAt = 0L
+        scheduleSuggestions("manual", force = true)
+    }
+
+    private fun scheduleSuggestions(reason: String, force: Boolean) {
+        val now = SystemClock.elapsedRealtime()
+        val cooldown = when (reason) {
+            "manual" -> 2_000L
+            "run_complete", "tab_enter" -> 15_000L
+            "telemetry" -> 90_000L
+            else -> 30_000L
+        }
+        if (!force && now - lastSuggestionAt < cooldown) return
+        if (_ui.value.aiBusy) return
+        lastSuggestionAt = now
+        suggestionJob?.cancel()
+        suggestionJob = viewModelScope.launch {
+            _ui.update { it.copy(suggestionsLoading = true) }
+            val s = _ui.value
+            val nowMillis = System.currentTimeMillis()
+            val local = AiPlanner.localSuggestions(s.telemetry, s.scheduled, nowMillis, s.notificationCount)
+            val finalList = if (s.aiStatus == AiStatus.Available) {
+                val prompt = AiPlanner.buildSuggestionsPrompt(
+                    telemetry = s.telemetry,
+                    scheduled = s.scheduled,
+                    lastSummary = lastRunSummary,
+                    nowMillis = nowMillis,
+                    notificationCount = s.notificationCount,
+                )
+                val generated = ai.generate(prompt).getOrNull()?.let { AiPlanner.parseSuggestions(it) } ?: emptyList()
+                if (generated.isEmpty()) local else (generated + local.filter { it !in generated }).take(4)
+            } else {
+                local
+            }
+            _ui.update { it.copy(suggestions = finalList, suggestionsLoading = false) }
+        }
+    }
+
+    // ------------------------------------------------------------ notifications (local)
+    fun refreshNotificationState() {
+        val app = getApplication<Application>()
+        _ui.update {
+            it.copy(
+                notificationsGranted = NotificationAccess.isEnabled(app),
+                notificationsConnected = RemoteNotificationListener.isConnected(),
+                notificationCount = NotificationStore.count(),
+            )
+        }
+    }
+
+    fun openNotificationSettings() {
+        NotificationAccess.openSettings(getApplication())
+    }
+
+    fun clearNotifications() {
+        NotificationStore.clear()
+        refreshNotificationState()
+        toast("알림 기록을 지웠습니다.")
+    }
+
+    // ------------------------------------------------------------ auto update
+    fun onUpdateRepoChange(value: String) {
+        _ui.update { it.copy(update = it.update.copy(repo = value)) }
+    }
+
+    fun saveUpdateRepo() {
+        val repo = _ui.value.update.repo.trim()
+        if (!UpdateManager.isValidRepo(repo)) {
+            toast("저장소는 owner/repo 형식이어야 합니다.")
+            return
+        }
+        prefs.edit().putString("update_repo", repo).apply()
+        if (_ui.value.authenticated) {
+            launchCommand("settings.set", JSONObject().put("key", "update_repo").put("value", repo)) {
+                toast("업데이트 저장소를 저장했습니다.")
+            }
+        } else {
+            toast("업데이트 저장소를 저장했습니다.")
+        }
+    }
+
+    private fun maybeSilentUpdateCheck() {
+        if (silentUpdateChecked) return
+        silentUpdateChecked = true
+        val last = prefs.getLong("last_update_check", 0L)
+        if (System.currentTimeMillis() - last < 6 * 3600_000L) return
+        prefs.edit().putLong("last_update_check", System.currentTimeMillis()).apply()
+        checkUpdate(manual = false)
+    }
+
+    fun checkUpdate(manual: Boolean = true) {
+        val repo = _ui.value.update.repo.trim()
+        if (!UpdateManager.isValidRepo(repo)) {
+            if (manual) toast("저장소는 owner/repo 형식이어야 합니다.")
+            _ui.update { it.copy(update = it.update.copy(error = "저장소 형식 오류 (owner/repo)")) }
+            return
+        }
+        if (_ui.value.update.checking) return
+        _ui.update { it.copy(update = it.update.copy(checking = true, error = null, notice = null)) }
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                UpdateManager.check(repo, BuildConfig.VERSION_NAME, UpdateManager.httpClient())
+            }
+            res.fold(
+                onSuccess = { info ->
+                    _ui.update {
+                        it.copy(
+                            update = it.update.copy(
+                                checking = false,
+                                info = info,
+                                error = null,
+                                notice = if (info.available) "새 버전 v${info.latest} 이 있습니다." else "최신 버전입니다 (v${info.current}).",
+                            )
+                        )
+                    }
+                    if (manual && info.available) toast("새 버전 v${info.latest} 이 있습니다.")
+                },
+                onFailure = { err ->
+                    _ui.update {
+                        it.copy(update = it.update.copy(checking = false, error = err.message ?: "업데이트 확인 실패"))
+                    }
+                    if (manual) toast(err.message ?: "업데이트 확인 실패")
+                },
+            )
+        }
+    }
+
+    fun downloadAndInstallUpdate() {
+        val app = getApplication<Application>()
+        val upd = _ui.value.update
+        val info = upd.info
+        if (info == null || !info.available) {
+            toast("먼저 '업데이트 확인'을 눌러 주세요.")
+            return
+        }
+        val url = info.downloadUrl
+        if (url.isNullOrBlank()) {
+            toast("릴리스에 ${UpdateManager.APK_ASSET} 자산이 없습니다.")
+            return
+        }
+        if (upd.downloading) return
+        if (!UpdateManager.canInstallPackages(app)) {
+            toast("'알 수 없는 앱 설치' 권한을 먼저 허용해 주세요.")
+            UpdateManager.openInstallPermissionSettings(app)
+            return
+        }
+        val dest = File(app.cacheDir, "updates/pc-iot-remote-${info.latest}.apk")
+        _ui.update {
+            it.copy(update = it.update.copy(downloading = true, progress = 0f, error = null, notice = null, installing = false))
+        }
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                UpdateManager.downloadAndVerify(
+                    url = url,
+                    dest = dest,
+                    expectedSha = info.sha256,
+                    client = UpdateManager.httpClient(),
+                    onProgress = { p ->
+                        _ui.update { it.copy(update = it.update.copy(progress = p)) }
+                    },
+                )
+            }
+            res.fold(
+                onSuccess = { file ->
+                    _ui.update {
+                        it.copy(
+                            update = it.update.copy(
+                                downloading = false,
+                                progress = 1f,
+                                installing = true,
+                                notice = if (info.sha256 != null) "SHA-256 검증 완료 — 설치 화면을 엽니다." else "다운로드 완료 — 설치 화면을 엽니다 (체크섬 없음).",
+                            )
+                        )
+                    }
+                    runCatching { UpdateManager.install(app, file) }.onFailure { e ->
+                        _ui.update { it.copy(update = it.update.copy(installing = false, error = "설치 화면을 열지 못했습니다: ${e.message}")) }
+                    }
+                },
+                onFailure = { err ->
+                    _ui.update {
+                        it.copy(update = it.update.copy(downloading = false, progress = null, error = err.message ?: "다운로드 실패"))
+                    }
+                    toast(err.message ?: "다운로드 실패")
+                },
+            )
+        }
+    }
+
+    fun installPermissionGranted(): Boolean = UpdateManager.canInstallPackages(getApplication())
+
+    fun openInstallPermissionSettings() {
+        UpdateManager.openInstallPermissionSettings(getApplication())
+    }
+
+    override fun onCleared() {
+        pendingDecision?.complete(false)
+        aiJob?.cancel()
+        client.disconnect()
+        ai.close()
+        super.onCleared()
+    }
+}
+
+@Suppress("unused")
+private fun fmtEpoch(unix: Double): String {
+    val cal = java.util.Calendar.getInstance().apply { timeInMillis = (unix * 1000).toLong() }
+    return String.format(Locale.US, "%02d:%02d:%02d", cal.get(java.util.Calendar.HOUR_OF_DAY), cal.get(java.util.Calendar.MINUTE), cal.get(java.util.Calendar.SECOND))
+}

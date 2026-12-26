@@ -1,0 +1,53 @@
+[package]
+name = "pc-iot-remote"
+version = "3.0.0"
+edition = "2021"
+rust-version = "1.85"
+description = "PC↔폰 로컬 WebSocket IoT 리모컨 v3 — 텔레메트리, 볼륨, 미디어, 전원(지연/예약), 클립보드, 원격 화면(멀티모니터 좌표 보정)·마우스·키보드, 셸/파일/프로세스 제어, QR 페어링, 자동 업데이트 (단일 바이너리)"
+license = "MIT"
+publish = false
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws"] }
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "time", "sync", "signal", "macros"] }
+serde_json = "1"
+sysinfo = { version = "0.40", default-features = false, features = ["system", "disk", "network"] }
+qrcode = { version = "0.15", default-features = false, features = ["std"] }
+rand = "0.10"
+# 순수 Rust JPEG 인코더 (의존성 0개, gnullvm 크로스 컴파일 OK)
+jpeg-encoder = { version = "0.6", default-features = false }
+# screen.capture(단일 프레임 base64) 용
+base64 = "0.22"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.101", features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Gdi",
+  "Win32_Media_Audio",
+  "Win32_Media_Audio_Endpoints",
+  "Win32_System_Com",
+  "Win32_System_Com_StructuredStorage",
+  "Win32_System_Ole",
+  "Win32_System_Variant",
+  "Win32_System_Console",
+  "Win32_System_DataExchange",
+  "Win32_System_Memory",
+  "Win32_System_Power",
+  "Win32_System_Shutdown",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+tokio-tungstenite = "0.30"
+futures-util = "0.3"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
