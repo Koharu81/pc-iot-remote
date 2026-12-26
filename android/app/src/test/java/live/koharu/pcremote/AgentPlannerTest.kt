@@ -510,6 +510,75 @@ class AgentPlannerTest {
         assertEquals("문서", direct.args.getString("path"))
     }
 
+    // ------------------------------------------------------------ v7.1.2 fs.mkdir on a file path guardrail
+
+    @Test
+    fun fsMkdirOnFilePathIsRewrittenToFsWrite() {
+        val step = AiPlanner.parseStepResponse(
+            """{"action":{"cmd":"fs.mkdir","path":"바탕화면/hello.txt"}}""",
+            userRequest = "바탕화면에 hello.txt 만들고 거기에 안녕하세요 넣어서 저장해줘",
+        )
+        assertNull(step.error)
+        assertFalse(step.final)
+        val action = step.action!!
+        assertEquals("fs.write", action.cmd)
+        assertEquals("바탕화면/hello.txt", action.args.getString("path"))
+        assertEquals("안녕하세요", action.args.getString("content"))
+        assertTrue(action.args.getBoolean("create_dirs"))
+        assertTrue(action.needsConfirm) // SAFE mode still asks before writing
+
+        // Without the user's text the content is empty, but the file path is still never created as a folder.
+        val empty = AiPlanner.parseStepResponse("""{"action":{"cmd":"fs.mkdir","path":"바탕화면/hello.txt"}}""")
+        assertEquals("fs.write", empty.action!!.cmd)
+        assertEquals("", empty.action!!.args.getString("content"))
+        assertTrue(empty.action!!.args.getBoolean("create_dirs"))
+
+        // Legacy single-shot shape gets the same guard.
+        val plan = AiPlanner.parseResponse("""{"reply":"","actions":[{"cmd":"fs.mkdir","path":"문서/notes.md"}]}""")
+        assertEquals("fs.write", plan.actions[0].cmd)
+        assertEquals("문서/notes.md", plan.actions[0].args.getString("path"))
+
+        // True for file names, false for folder names.
+        assertTrue(AiPlanner.looksLikeFilePath("바탕화면/hello.txt"))
+        assertTrue(AiPlanner.looksLikeFilePath("C:\\Users\\koharu\\Desktop\\a.json"))
+        assertFalse(AiPlanner.looksLikeFilePath("바탕화면/새폴더"))
+        assertFalse(AiPlanner.looksLikeFilePath("바탕화면"))
+    }
+
+    @Test
+    fun fsMkdirOnFolderPathStillExecutesMkdir() {
+        val step = AiPlanner.parseStepResponse(
+            """{"action":{"cmd":"fs.mkdir","path":"바탕화면/새폴더"}}""",
+            userRequest = "바탕화면에 새폴더 폴더 만들어줘",
+        )
+        assertNull(step.error)
+        assertEquals("fs.mkdir", step.action!!.cmd)
+        assertEquals("바탕화면/새폴더", step.action!!.args.getString("path"))
+
+        // A path that looks like a file, but the user explicitly asked for a folder → keep fs.mkdir.
+        val explicit = AiPlanner.parseStepResponse(
+            """{"action":{"cmd":"fs.mkdir","path":"바탕화면/hello.txt"}}""",
+            userRequest = "바탕화면에 hello.txt 폴더 만들어줘",
+        )
+        assertEquals("fs.mkdir", explicit.action!!.cmd)
+    }
+
+    @Test
+    fun compactPromptStatesFileWriteVsFolderMkdirAndStaysUnderBudget() {
+        val prompt = AiPlanner.buildStepPrompt(
+            userRequest = "바탕화면에 hello.txt 만들어줘",
+            history = emptyList(),
+            telemetry = telemetry(),
+            scheduled = emptyList(),
+            nowMillis = 1_799_990_000_000,
+            autonomy = AutonomyMode.SAFE,
+            conversationContext = "",
+            compact = true,
+        )
+        assertTrue(prompt.contains("파일(.txt 등)=fs.write, 폴더=fs.mkdir."))
+        assertTrue("compact prompt too long: ${prompt.length}", prompt.length < 1800)
+    }
+
     @Test
     fun compactPromptHasAppLaunchRuleAndStaysUnderBudget() {
         val prompt = AiPlanner.buildStepPrompt(

@@ -699,12 +699,25 @@ pub fn fs_edit(args: &Value) -> Result<Value, CmdError> {
 
 pub fn fs_mkdir(args: &Value) -> Result<Value, CmdError> {
     let path = required_path(args, "path")?;
-    let existed = path.is_dir();
-    if path.exists() && !existed {
+    // v7.1.2: an existing directory (e.g. 바탕화면) is not an error — report it cleanly.
+    if path.is_dir() {
+        return Ok(json!({
+            "ok": true,
+            "already_exists": true,
+            "created": false,
+            "path": path.to_string_lossy(),
+        }));
+    }
+    if path.exists() {
         return Err(CmdError::new("already_exists", "같은 이름의 파일이 이미 있습니다."));
     }
     fs::create_dir_all(&path).map_err(|e| io_err("디렉터리를 만들지 못했습니다", e))?;
-    Ok(json!({ "path": path.to_string_lossy(), "created": !existed }))
+    Ok(json!({
+        "ok": true,
+        "already_exists": false,
+        "created": true,
+        "path": path.to_string_lossy(),
+    }))
 }
 
 pub fn fs_move(args: &Value) -> Result<Value, CmdError> {
@@ -1497,6 +1510,28 @@ mod tests {
         fs_write(&json!({ "path": nested, "content": "x", "create_dirs": true })).unwrap();
         assert!(nested.exists());
         fs_delete(&json!({ "path": dir, "recursive": true })).unwrap();
+    }
+
+    #[test]
+    fn mkdir_existing_directory_reports_already_exists() {
+        let dir = temp_dir("mkdir-exists");
+        // An existing folder (e.g. 바탕화면) is reported cleanly instead of failing.
+        let r = fs_mkdir(&json!({ "path": dir })).unwrap();
+        assert_eq!(r["ok"], true);
+        assert_eq!(r["already_exists"], true);
+        assert_eq!(r["created"], false);
+        assert!(Path::new(r["path"].as_str().unwrap()).is_dir(), "{}", r["path"]);
+        // A new folder is created.
+        let fresh = fs_mkdir(&json!({ "path": dir.join("fresh/nested") })).unwrap();
+        assert_eq!(fresh["ok"], true);
+        assert_eq!(fresh["already_exists"], false);
+        assert_eq!(fresh["created"], true);
+        assert!(dir.join("fresh/nested").is_dir());
+        // A regular file with the same name is still an error.
+        let file = dir.join("a.txt");
+        fs::write(&file, "x").unwrap();
+        assert_eq!(fs_mkdir(&json!({ "path": file })).unwrap_err().code, "already_exists");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

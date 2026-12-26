@@ -234,6 +234,78 @@ class LocalIntentRouterTest {
         }
     }
 
+    // ------------------------------------------------------------ file creation → fs.write (v7.1.2)
+
+    @Test
+    fun fileCreationRequestsRouteToFsWriteNotMkdir() {
+        val hello = route("바탕화면에 hello.txt 만들고 거기에 안녕하세요 넣어서 저장해줘")!!
+        assertEquals("file", hello.matchedBy)
+        assertEquals(1, hello.actions.size)
+        assertEquals("fs.write", hello.actions[0].cmd)
+        assertEquals("바탕화면/hello.txt", hello.actions[0].args.getString("path"))
+        assertEquals("안녕하세요", hello.actions[0].args.getString("content"))
+        assertTrue(hello.actions[0].args.getBoolean("create_dirs"))
+
+        val memo = route("바탕 화면에 memo.txt 만들어줘")!!
+        assertEquals("fs.write", memo.actions[0].cmd)
+        assertEquals("바탕 화면/memo.txt", memo.actions[0].args.getString("path"))
+        assertEquals("", memo.actions[0].args.getString("content"))
+
+        val notes = route("문서에 notes.md 만들고 '오늘 할 일' 적어서 저장해줘")!!
+        assertEquals("fs.write", notes.actions[0].cmd)
+        assertEquals("문서/notes.md", notes.actions[0].args.getString("path"))
+        assertEquals("오늘 할 일", notes.actions[0].args.getString("content"))
+
+        val test = route("바탕 화면에 test.txt 만들어줘 내용: 반가워")!!
+        assertEquals("fs.write", test.actions[0].cmd)
+        assertEquals("바탕 화면/test.txt", test.actions[0].args.getString("path"))
+        assertEquals("반가워", test.actions[0].args.getString("content"))
+
+        val downloads = route("다운로드 폴더에 notes.md 생성해줘")!!
+        assertEquals("fs.write", downloads.actions[0].cmd)
+        assertEquals("다운로드/notes.md", downloads.actions[0].args.getString("path"))
+        assertEquals("", downloads.actions[0].args.getString("content"))
+
+        val doc = route("문서에 a.txt 만들고 '안녕 세상' 저장해")!!
+        assertEquals("fs.write", doc.actions[0].cmd)
+        assertEquals("문서/a.txt", doc.actions[0].args.getString("path"))
+        assertEquals("안녕 세상", doc.actions[0].args.getString("content"))
+
+        val bare = route("hello.txt 만들어줘")!!
+        assertEquals("file", bare.matchedBy)
+        assertEquals("fs.write", bare.actions[0].cmd)
+        assertEquals("hello.txt", bare.actions[0].args.getString("path"))
+        assertEquals("", bare.actions[0].args.getString("content"))
+        assertTrue(bare.actions[0].args.getBoolean("create_dirs"))
+
+        // "hello.txt에 안녕이라고 써줘" style content
+        val write = route("바탕화면에 note.txt에 반가워라고 써줘")!!
+        assertEquals("fs.write", write.actions[0].cmd)
+        assertEquals("바탕화면/note.txt", write.actions[0].args.getString("path"))
+        assertEquals("반가워", write.actions[0].args.getString("content"))
+    }
+
+    @Test
+    fun folderCreationAndAppLaunchAreNotHijackedByFileCreation() {
+        // Folder creation has no file extension → not fs.write (left to the model's fs.mkdir)
+        for (q in listOf("바탕화면에 새폴더 폴더 만들어줘", "바탕화면에 새폴더 만들어줘", "폴더 만들어줘", "다운로드에 프로젝트 폴더 생성해줘")) {
+            val r = route(q)
+            assertTrue(
+                "folder request hijacked as file write: $q -> ${r?.actions?.firstOrNull()?.cmd}",
+                r == null || r.actions.none { it.cmd == "fs.write" || it.cmd == "fs.mkdir" },
+            )
+        }
+        // App launch still wins
+        val discord = route("디스코드 열어줘")!!
+        assertEquals("app", discord.matchedBy)
+        assertEquals("app.launch", discord.actions[0].cmd)
+        assertEquals("discord", discord.actions[0].args.getString("target"))
+        // Opening / reading an existing file or naming a library is not file creation
+        assertNull(route("바탕화면에 hello.txt 열어줘"))
+        val next = route("next.js로 웹사이트 만들어줘")
+        assertTrue("next.js hijacked: ${next?.actions?.firstOrNull()?.cmd}", next == null || next.actions.none { it.cmd == "fs.write" })
+    }
+
     // ------------------------------------------------------------ non-commands fall through to the model
 
     @Test

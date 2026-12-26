@@ -383,9 +383,9 @@ object AiPlanner {
             "일반 대화·질문·요약·설명·코딩은 도구 없이 최종 답변으로 답한다. 도구는 한 단계에 하나, 결과는 [도구 실행 기록]으로 다시 온다."
         }
         val appRule = if (compact) {
-            "앱 실행은 fs.* 금지, app.launch. 웹은 url.open. 바탕화면/다운로드/문서/사진/홈 자동 변환."
+            "앱은 app.launch, 웹은 url.open(fs.* 금지). 바탕화면/다운로드/문서/사진/홈 자동. 파일(.txt 등)=fs.write, 폴더=fs.mkdir."
         } else {
-            "앱 실행('열어줘/켜줘/실행')은 fs.* 금지, 반드시 app.launch 사용. 웹사이트는 url.open 사용.\n경로의 바탕화면/다운로드/문서/사진/홈은 실제 사용자 폴더로 자동 변환된다."
+            "앱 실행('열어줘/켜줘/실행')은 fs.* 금지, 반드시 app.launch 사용. 웹사이트는 url.open 사용.\n경로의 바탕화면/다운로드/문서/사진/홈은 실제 사용자 폴더로 자동 변환된다.\n파일(.txt 등 확장자)=fs.write(content 포함), 폴더=fs.mkdir."
         }
         return """
             너는 Windows PC 리모컨 AI다. 한국어로 답한다. 출력은 JSON 객체 하나만.
@@ -437,7 +437,7 @@ object AiPlanner {
 
     // ------------------------------------------------------------------ parsing
 
-    fun parseResponse(raw: String): AiPlan {
+    fun parseResponse(raw: String, userRequest: String = ""): AiPlan {
         val text = raw.trim()
         val obj = parseJsonObjectLenient(text)
         if (obj == null) {
@@ -450,16 +450,16 @@ object AiPlanner {
             for (i in 0 until arr.length()) {
                 if (actions.size >= MAX_ACTIONS) break
                 val item = toActionObject(arr.opt(i))?.let { normalizeActionObject(it, obj) } ?: continue
-                toAction(item)?.let { actions.add(it) }
+                toAction(item)?.let { actions.add(guardFileAction(it, userRequest)) }
             }
         } else if (actions.isEmpty()) {
-            extractActionObject(obj)?.let { toAction(it)?.let { a -> actions.add(a) } }
+            extractActionObject(obj)?.let { toAction(it)?.let { a -> actions.add(guardFileAction(a, userRequest)) } }
         }
         return AiPlan(reply = reply, actions = actions, parsedFromJson = true)
     }
 
     /** Parse one agent step response. Plain prose is treated as a final general-chat answer. */
-    fun parseStepResponse(raw: String): AiStep {
+    fun parseStepResponse(raw: String, userRequest: String = ""): AiStep {
         val text = stripCodeFence(raw.trim())
         val obj = parseJsonObjectLenient(text)
         if (obj == null) {
@@ -483,7 +483,7 @@ object AiPlanner {
                 val item = toActionObject(legacy.opt(0))?.let { normalizeActionObject(it, obj) }
                 if (item != null) {
                     val a = toAction(item)
-                    if (a != null) return AiStep(thought, a, final = false, reply = "")
+                    if (a != null) return AiStep(thought, guardFileAction(a, userRequest), final = false, reply = "")
                     val cmd = optText(item, "cmd", "name", "tool", "command")
                     return AiStep(thought, null, final = false, reply = "", error = "사용할 수 없거나 인자가 잘못된 도구입니다: $cmd")
                 }
@@ -505,7 +505,39 @@ object AiPlanner {
         }
         val action = toAction(actionObj)
             ?: return AiStep(thought, null, final = false, reply = "", error = "사용할 수 없거나 인자가 잘못된 도구입니다: $cmd")
-        return AiStep(thought, action, final = false, reply = "")
+        return AiStep(thought, guardFileAction(action, userRequest), final = false, reply = "")
+    }
+
+    // ------------------------------------------------------------------ v7.1.2 file vs folder guardrail
+
+    private val EXPLICIT_FOLDER_WORDS = Regex("(폴더|디렉터리|디렉토리|folder|directory)", RegexOption.IGNORE_CASE)
+
+    /** True when the last path segment looks like a file name ("바탕화면/hello.txt", "notes.md"). */
+    internal fun looksLikeFilePath(path: String): Boolean {
+        val seg = path.trim().trimEnd('/', '\\', ' ').substringAfterLast('/').substringAfterLast('\\')
+        val dot = seg.lastIndexOf('.')
+        if (dot <= 0 || dot >= seg.length - 1) return false
+        return seg.substring(dot + 1).lowercase() in LocalIntentRouter.FILE_CREATE_EXTENSIONS
+    }
+
+    /**
+     * v7.1.2: Gemini Nano kept answering `fs.mkdir(path="바탕화면/hello.txt")` for
+     * "hello.txt 만들어줘" and created a folder with the file's name. A fs.mkdir whose
+     * path is clearly a file (known extension, no explicit 폴더/디렉터리 request) is
+     * rewritten to `fs.write(path, content, create_dirs=true)` before it can run.
+     */
+    internal fun guardFileAction(action: PlannedAction, userRequest: String = ""): PlannedAction {
+        if (action.cmd != "fs.mkdir") return action
+        val path = action.args.optString("path")
+        if (!looksLikeFilePath(path)) return action
+        if (EXPLICIT_FOLDER_WORDS.containsMatchIn(userRequest)) return action
+        val content = LocalIntentRouter.extractRequestedFileContent(userRequest)
+        val args = JSONObject()
+            .put("path", path)
+            .put("content", content)
+            .put("create_dirs", true)
+        val write = PlannedAction("fs.write", args, "파일 쓰기: ${oneLine(path, 44)} (${content.length}자)")
+        return write.copy(needsConfirm = requiresConfirmation(write, AutonomyMode.SAFE))
     }
 
     /** Pull the action object out of common Nano JSON shapes. */

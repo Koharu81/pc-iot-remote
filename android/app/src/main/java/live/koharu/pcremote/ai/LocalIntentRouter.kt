@@ -148,6 +148,9 @@ object LocalIntentRouter {
         // 5) App launch / website open — deterministic so Gemini Nano never picks fs.* for app names
         appLaunchIntent(flat)?.let { return it }
 
+        // 5.5) File creation (v7.1.2) — "바탕화면에 hello.txt 만들어줘" is fs.write, never fs.mkdir
+        fileWriteIntent(flat)?.let { return it }
+
         // 6) PC status summary
         if (isStatusQuery(flat)) {
             val sb = StringBuilder(localStatusSummary(telemetry))
@@ -299,6 +302,175 @@ object LocalIntentRouter {
         val action = AiPlanner.toAction(JSONObject().put("cmd", "app.launch").put("target", strippedName)) ?: return null
         return LocalIntent(matchedBy = "app", actions = listOf(action), reply = "")
     }
+
+    // ------------------------------------------------------------ file creation (v7.1.2)
+
+    /**
+     * v7.1.2: extensions that unambiguously mean "a file, not a folder".
+     * Also reused by [AiPlanner.looksLikeFilePath] so the model's fs.mkdir on a file
+     * name ("바탕화면/hello.txt") is rewritten to fs.write.
+     */
+    internal val FILE_CREATE_EXTENSIONS: Set<String> = linkedSetOf(
+        "yaml", "json", "jsonc", "toml", "html", "htm", "xhtml", "css", "scss", "sass", "less",
+        "markdown", "md", "txt", "text", "csv", "tsv", "log", "ini", "cfg", "conf", "env",
+        "properties", "xml", "sql", "gradle", "kt", "kts", "java", "scala", "groovy", "swift",
+        "dart", "lua", "rb", "php", "js", "mjs", "cjs", "jsx", "ts", "tsx", "vue", "svelte",
+        "py", "pyw", "rs", "cpp", "cc", "cxx", "hpp", "hh", "cs", "go", "bat", "ps1", "psm1",
+        "sh", "zsh", "bash", "yml", "c", "h", "r", "pl", "vb", "svg", "pdf",
+    )
+
+    private val FILE_EXT_ALTERNATION: String =
+        FILE_CREATE_EXTENSIONS.sortedByDescending { it.length }.joinToString("|")
+
+    /** First <base>.<ext> token in the request (quotes around it are not part of the name). */
+    private val FILE_NAME_TOKEN = Regex(
+        "(?<![A-Za-z0-9_.])(?<base>[^\\s/\\\\:*?\"<>|'“”‘’]+)\\.(?<ext>$FILE_EXT_ALTERNATION)(?![A-Za-z0-9])",
+        RegexOption.IGNORE_CASE,
+    )
+
+    /** "hello.txt 만들어줘", "notes.md 생성해줘", "hello.txt 파일을 만들어줘" — create verb right after the filename. */
+    private val FILE_CREATE_AFTER = Regex(
+        "^[\\s'\"”’]*" +
+            "(?:이라는|라는|라고|라도|쯤)?\\s*" +
+            "(?:파일을|파일은|파일에|파일|문서)?\\s*" +
+            "(?:을|를|은|는|이|가|에다가|에다|에|으로|로|하고|의|도|만|좀)?\\s*" +
+            "(?:새로|새|하나만|한\\s*개|하나)?\\s*" +
+            "(?:내용을|내용|텍스트|글을|글)?\\s*" +
+            "(?:만들|생성|저장|작성|써|적어|기록)",
+        RegexOption.IGNORE_CASE,
+    )
+
+    /** "hello.txt에 안녕이라고 써줘" — content follows the filename and ends in a create/save verb. */
+    private val FILE_CREATE_WITH_CONTENT = Regex(
+        "^\\s*(?:에다가|에다|안에|에)\\s+(?<body>.+?)\\s*(?:이라고|라고)?\\s*" +
+            "(?:써\\s*줘|써\\s*주세요|써|적어\\s*줘|적어|저장해\\s*줘|저장해|저장|작성해\\s*줘|작성해|작성|만들어\\s*줘|만들어)\\s*[.!?~]*$",
+        RegexOption.IGNORE_CASE,
+    )
+
+    /** Spoken special folders, longest first, kept as written ("바탕 화면" keeps its space). */
+    private val FILE_FOLDER_ALIASES = listOf(
+        "바탕 화면", "바탕화면", "데스크톱", "데스크탑", "desktop",
+        "다운로드", "downloads", "download",
+        "내 문서", "문서", "documents", "docs",
+        "사진", "그림", "pictures", "photos", "photo",
+        "음악", "music", "동영상", "비디오", "videos", "video",
+        "홈", "home", "~",
+    )
+
+    /** Words that mean the prefix is prose (not a folder name). */
+    private val NOT_A_FOLDER = Regex(
+        "(만들|생성|저장|작성|써|적어|해줘|해주세요|주세요|물어|대신|이거|그거|저거|뭐야|어디|있는|없는|파일)",
+        RegexOption.IGNORE_CASE,
+    )
+
+    /**
+     * Deterministic file creation (v7.1.2). The model used to emit `fs.mkdir` for
+     * "바탕화면에 hello.txt 만들어줘" and created a *folder* named hello.txt. Requests
+     * with an explicit file name + extension and a create/save verb go straight to
+     * `fs.write(create_dirs=true)` before Gemini Nano is called.
+     * Folder-only requests ("새폴더 폴더 만들어줘", "폴더 만들어줘") have no file token → null.
+     */
+    fun fileWriteIntent(flat: String): LocalIntent? {
+        val m = FILE_NAME_TOKEN.find(flat) ?: return null
+        val name = m.value.trim('"', '\'', '“', '”', '‘', '’')
+        val base = m.groups["base"]?.value.orEmpty()
+        if (base.isEmpty() || base.all { it.isDigit() }) return null
+        val suffix = flat.substring(m.range.last + 1)
+        if (!FILE_CREATE_AFTER.containsMatchIn(suffix) && !FILE_CREATE_WITH_CONTENT.matches(suffix)) return null
+        val content = extractFileContent(suffix)
+        val folder = folderPrefix(flat.substring(0, m.range.first))
+        val path = when {
+            folder.isNullOrEmpty() -> name
+            folder.endsWith("/") || folder.endsWith("\\") -> folder + name
+            else -> "$folder/$name"
+        }
+        val action = AiPlanner.toAction(
+            JSONObject()
+                .put("cmd", "fs.write")
+                .put("path", path)
+                .put("content", content)
+                .put("create_dirs", true)
+        ) ?: return null
+        return LocalIntent(matchedBy = "file", actions = listOf(action), reply = "")
+    }
+
+    /** Content the user asked to save for a file request ("" when none was given). */
+    internal fun extractRequestedFileContent(request: String): String {
+        val flat = request.replace(Regex("\\s+"), " ").trim()
+        val m = FILE_NAME_TOKEN.find(flat) ?: return ""
+        return extractFileContent(flat.substring(m.range.last + 1))
+    }
+
+    /** Extract the text to store from the part of the sentence after the filename. */
+    private fun extractFileContent(suffix: String): String {
+        val s = suffix.trim()
+        if (s.isEmpty()) return ""
+        // 1) explicit "내용: 반가워" / "내용=..."
+        Regex("내용\\s*[:：=]\\s*(.+)").find(s)?.let { return cleanFileContent(it.groupValues[1]) }
+        // 2) quoted text: 만들고 '안녕 세상' 저장해
+        Regex("['\"“”‘’]([^'\"“”‘’]+)['\"“”‘’]").find(s)?.let { return cleanFileContent(it.groupValues[1]) }
+        // 3) "거기에 안녕하세요 넣어서 저장해줘"
+        Regex("(?:거기에|거기|그\\s*안에|그곳에|여기에|여기|안에)\\s*(.+?)\\s*(?:이라고|라고)?\\s*(?:넣어서|넣어|넣고|넣|저장|적어|써|작성|입력|만들)")
+            .find(s)?.let { return cleanFileContent(it.groupValues[1]) }
+        // 4) "안녕이라고 써줘"
+        Regex("^\\s*(?:에다가|에다|안에|에)?\\s*(.+?)\\s*(?:이라고|라고)\\s*(?:써|적어|저장|작성|입력|넣|만들)").find(s)?.let {
+            val c = cleanFileContent(it.groupValues[1])
+            if (c.isNotEmpty()) return c
+        }
+        // 5) "에 안녕 써줘"
+        FILE_CREATE_WITH_CONTENT.matchEntire(s)?.let { return cleanFileContent(it.groups["body"]?.value.orEmpty()) }
+        return ""
+    }
+
+    private fun cleanFileContent(raw: String): String {
+        var s = raw.trim().trim('"', '\'', '“', '”', '‘', '’').trim()
+        s = s.replace(Regex("^(?:내용은|내용을|내용|텍스트|글)\\s*[:：=]?\\s*"), "")
+        // Only strip a trailing command when it is a separate word, so content like "좋아해" stays intact.
+        val tail = Regex(
+            "\\s+(?:이라고|라고)?\\s*(?:넣어서\\s*)?" +
+                "(?:저장해\\s*줘|저장해\\s*주세요|저장해|저장|작성해\\s*줘|작성해\\s*주세요|작성해|작성|써\\s*줘|써\\s*주세요|써|적어\\s*줘|적어\\s*주세요|적어|만들어\\s*줘|만들어|만들고|만들|넣어\\s*줘|넣어|넣고|해\\s*줘|해\\s*주세요|해|줘|주세요)\\s*[.!?~]*$"
+        )
+        var prev: String
+        do {
+            prev = s
+            s = s.replace(tail, "").trim()
+        } while (s != prev)
+        return s.trim().trim('"', '\'', '“', '”', '‘', '’').trim()
+    }
+
+    /** Folder written before the filename ("바탕화면에 hello.txt" → "바탕화면"), or null when none. */
+    private fun folderPrefix(prefixRaw: String): String? {
+        var p = prefixRaw.trim()
+        if (p.isEmpty()) return null
+        // Explicit path: "C:\\Users\\me\\Desktop\\hello.txt", "C:" alone
+        if (p.endsWith("/") || p.endsWith("\\")) return p
+        if (Regex("^[A-Za-z]:$").matches(p)) return "$p\\"
+        // Strip spoken particles / filler: "바탕 화면에" → "바탕 화면", "다운로드 폴더에" → "다운로드"
+        var prev: String
+        do {
+            prev = p
+            p = p.replace(Regex("(?:에다가|에다|으로|로|에\\s*파일|에|은|는|의|안에|안|쪽에|파일)$"), "").trim()
+            p = p.replace(Regex("\\s*폴더$"), "").trim()
+        } while (p != prev && p.isNotEmpty())
+        if (p.isEmpty()) return null
+        // Spoken special folder anywhere in the prefix, kept as written ("바탕 화면").
+        val lower = p.lowercase()
+        for (alias in FILE_FOLDER_ALIASES) {
+            val a = alias.lowercase()
+            val idx = lower.indexOf(a)
+            if (idx < 0) continue
+            val before = p.getOrNull(idx - 1)
+            val after = p.getOrNull(idx + alias.length)
+            if (before != null && before.isAsciiLetterOrDigit()) continue
+            if (after != null && after.isAsciiLetterOrDigit()) continue
+            return p.substring(idx, idx + alias.length)
+        }
+        // Plain short folder name ("projects 폴더에 main.py" → "projects")
+        if (p.length in 1..24 && !NOT_A_FOLDER.containsMatchIn(p) && p.none { it in "?!,." }) return p
+        return null
+    }
+
+    private fun Char.isAsciiLetterOrDigit(): Boolean = this in 'a'..'z' || this in 'A'..'Z' || this in '0'..'9'
 
     /**
      * Detect "카톡 알림 요약해줘" / "디코 알림 뭐 왔어?" style requests.

@@ -1093,7 +1093,7 @@ class PcRemoteViewModel(app: Application) : AndroidViewModel(app) {
             val output = gen.getOrThrow()
             val raw = output.text
             lastRaw = raw
-            val step = AiPlanner.parseStepResponse(raw)
+            val step = AiPlanner.parseStepResponse(raw, request)
             if (step.error != null) {
                 parseErrors++
                 if (parseErrors >= 2) {
