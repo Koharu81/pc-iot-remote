@@ -83,7 +83,11 @@ pub struct ConfigFile {
     /// Start a Cloudflare Quick Tunnel on boot (`--tunnel` / `PC_REMOTE_TUNNEL=1`).
     pub tunnel: bool,
     /// External URL for a Cloudflare Named Tunnel / Tailscale / reverse proxy.
+    /// `None` means "use the built-in fixed domain" unless `public_url_cleared` is set.
     pub public_url: Option<String>,
+    /// The built-in fixed domain (`https://remote.koharu.live`) was explicitly turned off
+    /// with `--public-url ""` / `settings.set public_url ""`. Persisted as `"public_url": ""`.
+    pub public_url_cleared: bool,
 }
 
 /// Load every known setting; missing/invalid fields fall back to defaults.
@@ -106,6 +110,12 @@ pub fn load_config(path: &Path) -> ConfigFile {
         .and_then(Value::as_str)
         .map(|s| s.trim().trim_end_matches('/').to_string())
         .filter(|s| !s.is_empty());
+    // `"public_url": ""` or `null` = the user explicitly disabled the built-in fixed domain.
+    cfg.public_url_cleared = match value.get("public_url") {
+        Some(Value::Null) => true,
+        Some(Value::String(s)) => s.trim().is_empty(),
+        _ => false,
+    };
     cfg
 }
 
@@ -127,8 +137,14 @@ pub fn save_config(path: &Path, cfg: &ConfigFile) -> Result<(), CmdError> {
         body.insert("update_repo".to_string(), json!(repo.trim()));
     }
     body.insert("tunnel".to_string(), json!(cfg.tunnel));
-    if let Some(url) = &cfg.public_url {
-        body.insert("public_url".to_string(), json!(url.trim()));
+    match cfg.public_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(url) => {
+            body.insert("public_url".to_string(), json!(url));
+        }
+        None if cfg.public_url_cleared => {
+            body.insert("public_url".to_string(), json!(""));
+        }
+        None => {}
     }
     fs::write(path, Value::Object(body).to_string())
         .map_err(|e| CmdError::new("io_error", format!("설정 저장 실패: {e}")))
@@ -182,6 +198,151 @@ pub fn compare_versions(a: &str, b: &str) -> Ordering {
         }
     }
     Ordering::Equal
+}
+
+// ---------------------------------------------------------------------------
+// external access resolution (v6: built-in fixed domain + Quick Tunnel override)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExternalSettings {
+    pub tunnel_enabled: bool,
+    /// External address the server advertises (`None` = LAN only or Quick Tunnel provides it).
+    pub public_url: Option<String>,
+    /// `public_url` is the built-in fixed domain, not a user-supplied address.
+    pub public_url_is_default: bool,
+    /// The user explicitly turned the external address off (`--public-url ""`, config, `settings.set`).
+    pub public_url_cleared: bool,
+}
+
+/// Resolve external access settings for a server start.
+///
+/// Precedence: CLI `--public-url` (`""` clears) > `PC_REMOTE_PUBLIC_URL` > `config.json`
+/// (`public_url` / `"public_url": ""`) > built-in fixed domain `https://remote.koharu.live`.
+/// When a Quick Tunnel is enabled (`--tunnel`, `PC_REMOTE_TUNNEL=1`, config `tunnel`) and no
+/// explicit URL was given, the tunnel provides the external URL instead of the fixed domain.
+pub fn resolve_external_settings(
+    cli_public_url: Option<&str>,
+    env_public_url: Option<&str>,
+    cli_tunnel: bool,
+    env_tunnel: bool,
+    cfg: &ConfigFile,
+) -> Result<ExternalSettings, String> {
+    let tunnel_enabled = cli_tunnel || env_tunnel || cfg.tunnel;
+    enum Candidate<'a> {
+        Url(&'a str),
+        Cleared,
+        Default,
+    }
+    let env_url = env_public_url.map(str::trim).filter(|s| !s.is_empty());
+    let cfg_url = cfg.public_url.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let candidate = match cli_public_url.map(str::trim) {
+        Some("") => Candidate::Cleared,
+        Some(url) => Candidate::Url(url),
+        None => match env_url {
+            Some(url) => Candidate::Url(url),
+            None => match cfg_url {
+                Some(url) => Candidate::Url(url),
+                None if cfg.public_url_cleared => Candidate::Cleared,
+                None => Candidate::Default,
+            },
+        },
+    };
+    Ok(match candidate {
+        Candidate::Url(raw) => ExternalSettings {
+            tunnel_enabled,
+            public_url: Some(crate::tunnel::normalize_public_url(raw)?),
+            public_url_is_default: false,
+            public_url_cleared: false,
+        },
+        Candidate::Cleared => ExternalSettings {
+            tunnel_enabled,
+            public_url: None,
+            public_url_is_default: false,
+            public_url_cleared: true,
+        },
+        Candidate::Default => {
+            if tunnel_enabled {
+                ExternalSettings {
+                    tunnel_enabled,
+                    public_url: None,
+                    public_url_is_default: false,
+                    public_url_cleared: false,
+                }
+            } else {
+                ExternalSettings {
+                    tunnel_enabled,
+                    public_url: Some(crate::tunnel::DEFAULT_PUBLIC_URL.to_string()),
+                    public_url_is_default: true,
+                    public_url_cleared: false,
+                }
+            }
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// startup update check decision (v6: always check GitHub Releases on launch)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartupUpdateAction {
+    /// Check disabled, or the current version already is the latest.
+    Skip,
+    /// A newer release exists but `--no-auto-update`: print a banner only.
+    NotifyOnly,
+    /// A newer release exists: download, verify SHA-256 and apply (Windows replaces + restarts).
+    AutoApply,
+}
+
+/// Pure decision table for the launch-time release check.
+pub fn startup_update_action(
+    no_update_check: bool,
+    no_auto_update: bool,
+    current: &str,
+    latest: &str,
+) -> StartupUpdateAction {
+    if no_update_check {
+        return StartupUpdateAction::Skip;
+    }
+    if compare_versions(latest, current) != Ordering::Greater {
+        return StartupUpdateAction::Skip;
+    }
+    if no_auto_update {
+        StartupUpdateAction::NotifyOnly
+    } else {
+        StartupUpdateAction::AutoApply
+    }
+}
+
+/// Launch-time check against a custom current version + fetcher (unit-testable).
+/// Returns `Ok(None)` when the check is disabled or no newer release exists.
+pub fn startup_check_for(
+    repo: &str,
+    current: &str,
+    no_update_check: bool,
+    no_auto_update: bool,
+    fetcher: Fetcher<'_>,
+) -> Result<Option<(StartupUpdateAction, UpdateCheck)>, CmdError> {
+    if no_update_check {
+        return Ok(None);
+    }
+    let check = check_update_for(repo, current, EXE_ASSET, fetcher)?;
+    match startup_update_action(false, no_auto_update, &check.current, &check.latest) {
+        StartupUpdateAction::Skip => Ok(None),
+        action => Ok(Some((action, check))),
+    }
+}
+
+/// Launch-time check with the real network fetcher. Never panics; offline is an `Err`.
+pub fn startup_check(
+    repo: &str,
+    no_update_check: bool,
+    no_auto_update: bool,
+) -> Result<Option<(StartupUpdateAction, UpdateCheck)>, CmdError> {
+    startup_check_for(repo, VERSION, no_update_check, no_auto_update, &|url| {
+        http_get(url, MAX_JSON_BYTES)
+    })
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -952,6 +1113,7 @@ mod tests {
             update_repo: Some("Koharu81/pc-iot-remote".to_string()),
             tunnel: true,
             public_url: Some("https://remote.koharu.live".to_string()),
+            public_url_cleared: false,
         };
         save_config(&path, &cfg).unwrap();
         assert_eq!(load_config(&path), cfg);
@@ -961,11 +1123,126 @@ mod tests {
         assert_eq!(after.update_repo.as_deref(), Some("someone/other"));
         assert!(after.tunnel);
         assert_eq!(after.public_url.as_deref(), Some("https://remote.koharu.live"));
+        // Explicitly clearing the fixed domain persists as `"public_url": ""`.
+        let cleared = ConfigFile {
+            update_repo: Some("Koharu81/pc-iot-remote".to_string()),
+            tunnel: false,
+            public_url: None,
+            public_url_cleared: true,
+        };
+        save_config(&path, &cleared).unwrap();
+        assert_eq!(load_config(&path), cleared);
+        let raw: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(raw["public_url"], json!(""));
         // Missing or corrupt config falls back to defaults.
         assert_eq!(load_config(&dir.join("missing.json")), ConfigFile::default());
         std::fs::write(&path, "{not json").unwrap();
         assert_eq!(load_config(&path), ConfigFile::default());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolves_fixed_domain_with_overrides_and_clear() {
+        let empty = ConfigFile::default();
+        // v6: no flags/config -> built-in fixed domain.
+        let ext = resolve_external_settings(None, None, false, false, &empty).unwrap();
+        assert_eq!(ext.public_url.as_deref(), Some("https://remote.koharu.live"));
+        assert!(ext.public_url_is_default);
+        assert!(!ext.tunnel_enabled);
+        assert!(!ext.public_url_cleared);
+
+        // CLI -> normalized override.
+        let ext = resolve_external_settings(Some("https://example.com/"), None, false, false, &empty).unwrap();
+        assert_eq!(ext.public_url.as_deref(), Some("https://example.com"));
+        assert!(!ext.public_url_is_default);
+        // CLI empty string clears the default domain.
+        let ext = resolve_external_settings(Some(""), None, false, false, &empty).unwrap();
+        assert_eq!(ext.public_url, None);
+        assert!(ext.public_url_cleared);
+        assert!(!ext.public_url_is_default);
+        // CLI beats env/config.
+        let cfg = ConfigFile {
+            public_url: Some("https://cfg.example.com".to_string()),
+            ..Default::default()
+        };
+        let ext = resolve_external_settings(Some(""), Some("https://env.example.com"), false, false, &cfg).unwrap();
+        assert_eq!(ext.public_url, None);
+        assert!(ext.public_url_cleared);
+
+        // env -> override; config -> override; config cleared -> off.
+        let ext = resolve_external_settings(None, Some("https://env.example.com"), false, false, &empty).unwrap();
+        assert_eq!(ext.public_url.as_deref(), Some("https://env.example.com"));
+        let ext = resolve_external_settings(None, None, false, false, &cfg).unwrap();
+        assert_eq!(ext.public_url.as_deref(), Some("https://cfg.example.com"));
+        let cfg_cleared = ConfigFile { public_url_cleared: true, ..Default::default() };
+        let ext = resolve_external_settings(None, None, false, false, &cfg_cleared).unwrap();
+        assert_eq!(ext.public_url, None);
+        assert!(ext.public_url_cleared);
+
+        // Quick Tunnel (--tunnel / env / config) overrides the default domain.
+        for (cli_t, env_t, cfg_t) in [(true, false, false), (false, true, false), (false, false, true)] {
+            let cfg_tunnel = ConfigFile { tunnel: cfg_t, ..Default::default() };
+            let ext = resolve_external_settings(None, None, cli_t, env_t, &cfg_tunnel).unwrap();
+            assert!(ext.tunnel_enabled);
+            assert_eq!(ext.public_url, None, "tunnel should own the URL");
+            assert!(!ext.public_url_is_default);
+        }
+        // Invalid override is rejected.
+        assert!(resolve_external_settings(Some("ftp://bad"), None, false, false, &empty).is_err());
+    }
+
+    #[test]
+    fn startup_update_decision_table() {
+        use StartupUpdateAction::*;
+        // newer version triggers auto-apply by default
+        assert_eq!(startup_update_action(false, false, "6.0.0", "6.0.1"), AutoApply);
+        assert_eq!(startup_update_action(false, false, "6.0.0", "7.0.0"), AutoApply);
+        // equal / older skip
+        assert_eq!(startup_update_action(false, false, "6.0.0", "6.0.0"), Skip);
+        assert_eq!(startup_update_action(false, false, "6.0.0", "3.2.0"), Skip);
+        assert_eq!(startup_update_action(false, false, "6.0.0", "5.9.9"), Skip);
+        // --no-update-check skips even when a newer release exists
+        assert_eq!(startup_update_action(true, false, "6.0.0", "9.9.9"), Skip);
+        // --no-auto-update notifies only
+        assert_eq!(startup_update_action(false, true, "6.0.0", "9.9.9"), NotifyOnly);
+        assert_eq!(startup_update_action(false, true, "6.0.0", "6.0.0"), Skip);
+        assert_eq!(startup_update_action(true, true, "6.0.0", "9.9.9"), Skip);
+    }
+
+    #[test]
+    fn startup_check_reads_release_and_decides() {
+        let fetcher_newer = |url: &str| -> Result<Vec<u8>, String> {
+            if url.ends_with("/releases/latest") {
+                Ok(release_json("v9.9.9"))
+            } else {
+                Ok(format!("{}  pc-iot-remote.exe\n", "a".repeat(64)).into_bytes())
+            }
+        };
+        let (action, check) = startup_check_for("Koharu81/pc-iot-remote", "6.0.0", false, false, &fetcher_newer)
+            .unwrap()
+            .expect("newer release should trigger");
+        assert_eq!(action, StartupUpdateAction::AutoApply);
+        assert_eq!(check.latest, "9.9.9");
+        assert!(check.available);
+
+        let (action, _) = startup_check_for("Koharu81/pc-iot-remote", "6.0.0", false, true, &fetcher_newer)
+            .unwrap()
+            .expect("notify only");
+        assert_eq!(action, StartupUpdateAction::NotifyOnly);
+
+        // --no-update-check never touches the network.
+        let no_fetch = |_: &str| -> Result<Vec<u8>, String> { Err("network must not be called".into()) };
+        assert!(startup_check_for("Koharu81/pc-iot-remote", "6.0.0", true, false, &no_fetch).unwrap().is_none());
+
+        // same / older release -> nothing to announce.
+        let fetcher_same = |_: &str| -> Result<Vec<u8>, String> { Ok(release_json("v6.0.0")) };
+        assert!(startup_check_for("Koharu81/pc-iot-remote", "6.0.0", false, false, &fetcher_same).unwrap().is_none());
+        let fetcher_old = |_: &str| -> Result<Vec<u8>, String> { Ok(release_json("v3.2.0")) };
+        assert!(startup_check_for("Koharu81/pc-iot-remote", "6.0.0", false, false, &fetcher_old).unwrap().is_none());
+
+        // offline -> Err (caller logs one line and keeps serving).
+        let offline = |_: &str| -> Result<Vec<u8>, String> { Err("Could not resolve host".into()) };
+        assert!(startup_check_for("Koharu81/pc-iot-remote", "6.0.0", false, false, &offline).is_err());
     }
 
     #[test]

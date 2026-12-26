@@ -214,9 +214,12 @@ pub async fn handle_command(msg: &Value, state: &Arc<AppState>) -> Value {
                         None => None,
                     };
                     state.set_public_url(normalized.clone());
+                    // v6: empty value explicitly turns off the built-in fixed domain (persisted as "public_url": "").
+                    state.set_public_url_cleared(normalized.is_none());
                     state.save_tunnel_config().map(|_| json!({
                         "public_url": state.public_url(),
                         "remote_url": state.remote_url(),
+                        "public_url_cleared": state.public_url_cleared(),
                     }))
                 }
                 "tunnel" => match msg.get("value").and_then(Value::as_bool) {
@@ -449,7 +452,11 @@ pub(crate) mod test_support {
     use super::*;
 
     pub fn test_state() -> Arc<AppState> {
-        Arc::new(AppState::new("123456".to_string()))
+        let mut state = AppState::new("123456".to_string());
+        // Isolate config.json so settings.set tests never touch the real user config.
+        state.config_path = std::env::temp_dir().join(format!("pc-remote-ctl-cfg-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&state.config_path);
+        Arc::new(state)
     }
 
     pub fn result_of(state: &Arc<AppState>, cmd: &str, extra: Value) -> Value {
@@ -566,6 +573,17 @@ mod tests {
         assert_eq!(r["code"], "invalid_value");
         let r = result_of(&state, "settings.set", json!({ "key": "public_url", "value": "" }));
         assert_eq!(r["data"]["public_url"], Value::Null);
+        assert_eq!(r["data"]["public_url_cleared"], true);
+        // v6: clearing the fixed domain is persisted as "public_url": "".
+        let saved = update::load_config(&state.config_path);
+        assert!(saved.public_url_cleared);
+        assert!(saved.public_url.is_none());
+        // Setting an address again turns the external default/custom URL back on in config.
+        let r = result_of(&state, "settings.set", json!({ "key": "public_url", "value": "https://remote.koharu.live" }));
+        assert_eq!(r["data"]["public_url"], "https://remote.koharu.live");
+        assert_eq!(r["data"]["public_url_cleared"], false);
+        assert!(!update::load_config(&state.config_path).public_url_cleared);
+        let _ = std::fs::remove_file(&state.config_path);
         let r = result_of(&state, "settings.set", json!({ "key": "tunnel", "value": true }));
         assert_eq!(r["ok"], true);
         assert_eq!(r["data"]["tunnel"], true);

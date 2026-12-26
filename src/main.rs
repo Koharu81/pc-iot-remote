@@ -145,39 +145,51 @@ fn run_wol(mac: &str, broadcast: &str, port: u16) -> ExitCode {
 }
 
 async fn run_server(args: Args, pin: String, repo: String) -> ExitCode {
-    // External access settings: CLI flag > env > config.json.
+    // External access settings: CLI flag > env > config.json > built-in fixed domain (v6).
     let cfg_path = update::config_path();
     let cfg = update::load_config(&cfg_path);
     let env_tunnel = args::env_truthy(std::env::var("PC_REMOTE_TUNNEL").ok().as_deref());
-    let cli_public = args.public_url.clone().filter(|s| !s.trim().is_empty());
-    let env_public = std::env::var("PC_REMOTE_PUBLIC_URL")
-        .ok()
-        .filter(|s| !s.trim().is_empty());
-    let tunnel_enabled = args.tunnel || env_tunnel || cfg.tunnel;
-    let public_raw = cli_public.clone().or(env_public).or(cfg.public_url.clone());
-    let public_url = match public_raw {
-        Some(raw) => match tunnel::normalize_public_url(&raw) {
-            Ok(url) => Some(url),
-            Err(msg) => {
-                eprintln!("오류: {msg}");
-                return ExitCode::from(2);
-            }
-        },
-        None => None,
+    let env_public = std::env::var("PC_REMOTE_PUBLIC_URL").ok();
+    let ext = match update::resolve_external_settings(
+        args.public_url.as_deref(),
+        env_public.as_deref(),
+        args.tunnel,
+        env_tunnel,
+        &cfg,
+    ) {
+        Ok(ext) => ext,
+        Err(msg) => {
+            eprintln!("오류: {msg}");
+            return ExitCode::from(2);
+        }
     };
+    let tunnel_enabled = ext.tunnel_enabled;
+    let public_url = ext.public_url.clone();
     // Remember CLI-provided tunnel/public URL so the next plain launch keeps them.
-    if args.tunnel || cli_public.is_some() {
+    if args.tunnel || args.public_url.is_some() {
+        let cli_public = args.public_url.as_deref().map(str::trim);
+        let saved_public = match cli_public {
+            Some("") => None,
+            Some(_) => public_url.clone(),
+            None => cfg.public_url.clone(),
+        };
+        let saved_cleared = match cli_public {
+            Some("") => true,
+            Some(_) => false,
+            None => cfg.public_url_cleared,
+        };
         let merged = update::ConfigFile {
             update_repo: Some(repo.clone()),
             tunnel: tunnel_enabled,
-            public_url: public_url.clone(),
+            public_url: saved_public,
+            public_url_cleared: saved_cleared,
         };
         if let Err(err) = update::save_config(&cfg_path, &merged) {
             eprintln!("설정 저장 실패: {}", err.message);
         }
     }
 
-    let listener = match TcpListener::bind((args.host.as_str(), args.port)).await {
+    let listener = match bind_with_retry(args.host.as_str(), args.port).await {
         Ok(listener) => listener,
         Err(err) => {
             eprintln!(
@@ -195,6 +207,7 @@ async fn run_server(args: Args, pin: String, repo: String) -> ExitCode {
     let state = Arc::new(AppState::new(pin.clone()));
     state.set_tunnel_enabled(tunnel_enabled);
     state.set_public_url(public_url.clone());
+    state.set_public_url_cleared(ext.public_url_cleared);
     // CLI flag persists to the settings file; env override stays in memory unless saved via settings.set.
     if let Some(cli_repo) = args.update_repo.clone() {
         if let Err(err) = state.set_update_repo(&cli_repo) {
@@ -210,13 +223,19 @@ async fn run_server(args: Args, pin: String, repo: String) -> ExitCode {
     let show_qr = !args.no_qr && (args.qr || std::io::stdout().is_terminal());
     print_banner(&args.host, bound_port, &pin, show_qr, &state);
 
-    // External (LTE/5G) access: named/public URL immediately, or Quick Tunnel once cloudflared reports a URL.
+    // External (LTE/5G) access: named/fixed URL immediately, or Quick Tunnel once cloudflared reports a URL.
     let mut tunnel_proc: Option<tunnel::TunnelProcess> = None;
     if let Some(url) = public_url.clone() {
-        print_external_banner(&url, &pin, show_qr);
+        print_external_banner(&url, &pin, show_qr, ext.public_url_is_default);
     } else if tunnel_enabled {
         println!();
         println!("  외부 접속(Cloudflare Quick Tunnel) 시작 중… 잠시 후 외부 주소와 QR이 표시됩니다.");
+        if !args.tunnel && !env_tunnel && cfg.tunnel {
+            println!(
+                "  (config.json 의 \"tunnel\": true 로 켜짐 — 고정 도메인을 쓰려면 \"tunnel\": false 로 저장하거나 --public-url {} 로 실행하세요)",
+                tunnel::DEFAULT_PUBLIC_URL
+            );
+        }
         let tunnel_host = match args.host.as_str() {
             "" | "0.0.0.0" | "::" => "127.0.0.1".to_string(),
             "::1" => "[::1]".to_string(),
@@ -225,6 +244,17 @@ async fn run_server(args: Args, pin: String, repo: String) -> ExitCode {
         };
         let local_url = format!("http://{tunnel_host}:{bound_port}");
         tunnel_proc = start_quick_tunnel(state.clone(), &local_url, pin.clone(), show_qr);
+    }
+
+    // v6: always check GitHub Releases on launch (background; never blocks or crashes the server).
+    let no_update_check = args.no_update_check
+        || args::env_truthy(std::env::var("PC_REMOTE_NO_UPDATE_CHECK").ok().as_deref());
+    let no_auto_update = args.no_auto_update
+        || args::env_truthy(std::env::var("PC_REMOTE_NO_AUTO_UPDATE").ok().as_deref());
+    if no_update_check {
+        println!("  자동 업데이트 확인: 꺼짐 (--no-update-check)");
+    } else {
+        spawn_startup_update_check(state.clone(), no_auto_update);
     }
 
     let app = assets::router(state.clone());
@@ -249,6 +279,91 @@ async fn run_server(args: Args, pin: String, repo: String) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// Bind the listening socket. A self-update restart spawns the new exe before this process exits,
+/// so retry briefly while the port is still held by the previous instance.
+async fn bind_with_retry(host: &str, port: u16) -> std::io::Result<TcpListener> {
+    const ATTEMPTS: u32 = 20;
+    let mut attempt = 1;
+    loop {
+        match TcpListener::bind((host, port)).await {
+            Ok(listener) => return Ok(listener),
+            Err(err) if err.kind() == std::io::ErrorKind::AddrInUse && attempt < ATTEMPTS => {
+                attempt += 1;
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// Launch-time GitHub Releases check in the background (v6).
+///
+/// Newer release → banner + (default) download, SHA-256 verify, replace & restart;
+/// `--no-auto-update` → banner only. Any network error logs one line and the server keeps running.
+fn spawn_startup_update_check(state: Arc<AppState>, no_auto_update: bool) {
+    tokio::spawn(async move {
+        let repo = state.update_repo();
+        let checked = tokio::task::spawn_blocking(move || update::startup_check(&repo, false, no_auto_update)).await;
+        let (action, check) = match checked {
+            Ok(Ok(Some(found))) => found,
+            Ok(Ok(None)) => return, // already up to date
+            Ok(Err(err)) => {
+                println!();
+                println!("  [업데이트] 실행 시 확인 실패 — {} (서버는 계속 실행합니다)", err.message);
+                return;
+            }
+            Err(join) => {
+                println!();
+                println!("  [업데이트] 확인 작업 오류: {join} (서버는 계속 실행합니다)");
+                return;
+            }
+        };
+        let line = "=".repeat(56);
+        println!();
+        println!("{line}");
+        println!("  새 버전 v{} 발견!  (현재 v{})", check.latest, check.current);
+        if !check.html_url.is_empty() {
+            println!("  릴리스: {}", check.html_url);
+        }
+        match action {
+            update::StartupUpdateAction::Skip => {}
+            update::StartupUpdateAction::NotifyOnly => {
+                println!("  --no-auto-update: 알림만 하고 자동 업데이트는 하지 않습니다.");
+                println!("  적용하려면: pc-iot-remote.exe --update");
+                println!("{line}");
+            }
+            update::StartupUpdateAction::AutoApply => {
+                println!("  자동으로 내려받아 SHA-256 검증 후 새 버전으로 재시작합니다…");
+                println!("{line}");
+                let repo = state.update_repo();
+                let applied = tokio::task::spawn_blocking(move || update::apply_update(&repo)).await;
+                match applied {
+                    Ok(Ok(value)) if value.get("updated").and_then(serde_json::Value::as_bool) == Some(true) => {
+                        println!("  새 버전 v{} 설치 완료 — 서버를 종료하고 새 버전으로 전환합니다.", check.latest);
+                        let st = state.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(400)).await;
+                            st.shutdown.notify_waiters();
+                        });
+                    }
+                    Ok(Ok(value)) => {
+                        println!("  자동 업데이트 결과: {value} — 현재 v{}로 계속 실행합니다.", check.current);
+                    }
+                    Ok(Err(err)) => {
+                        println!(
+                            "  자동 업데이트 실패 [{}]: {} — 현재 v{}로 계속 실행합니다.",
+                            err.code, err.message, check.current
+                        );
+                    }
+                    Err(join) => {
+                        println!("  자동 업데이트 작업 오류: {join} — 현재 v{}로 계속 실행합니다.", check.current);
+                    }
+                }
+            }
+        }
+    });
+}
+
 /// Spawn `cloudflared` for a Quick Tunnel; returns None (LAN server keeps running) when missing/failed.
 fn start_quick_tunnel(
     state: Arc<AppState>,
@@ -264,7 +379,7 @@ fn start_quick_tunnel(
     let st = state.clone();
     match tunnel::TunnelProcess::spawn(&bin, local_url, move |url| {
         st.set_tunnel_url(Some(url.clone()));
-        print_external_banner(&url, &pin, show_qr);
+        print_external_banner(&url, &pin, show_qr, false);
     }) {
         Ok(proc) => Some(proc),
         Err(err) => {
@@ -276,13 +391,16 @@ fn start_quick_tunnel(
 }
 
 /// Print the external (LTE/5G) URL, pairing URI and its QR code.
-fn print_external_banner(url: &str, pin: &str, show_qr: bool) {
+fn print_external_banner(url: &str, pin: &str, show_qr: bool, is_default: bool) {
     let base = url.trim_end_matches('/');
     let uri = tunnel::external_pairing_uri(base, pin, VERSION);
     let line = "=".repeat(56);
     println!();
     println!("{line}");
     println!("  외부 접속 주소 (LTE/5G · 인터넷): {base}");
+    if is_default {
+        println!("  기본 고정 도메인 — 다른 주소는 --public-url <URL>, 해제는 --public-url \"\"");
+    }
     println!("  외부 페어링 URI: {uri}");
     println!("  브라우저 PWA: {base}/?pin={pin}");
     if show_qr {

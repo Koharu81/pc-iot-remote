@@ -1,6 +1,6 @@
 /* PC IoT Remote — minimal service worker so the PWA can be installed and the
    shell still opens when the PC is briefly unreachable (network-first). */
-const CACHE = 'pc-iot-remote-v3.2.0';
+const CACHE = 'pc-iot-remote-v6.0.0';
 const SHELL = ['/', '/manifest.json', '/icon-192.png', '/icon-512.png'];
 
 self.addEventListener('install', (event) => {

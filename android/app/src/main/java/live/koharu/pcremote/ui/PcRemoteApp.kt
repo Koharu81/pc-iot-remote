@@ -118,6 +118,18 @@ fun PcRemoteApp(vm: PcRemoteViewModel = viewModel()) {
                     FullscreenScreenScreen(state, vm, onClose = { fullscreen = false })
                 }
 
+                // v6: launch-time auto-update dialog (shown when the startup check finds a newer release).
+                state.update.autoPrompt?.let { prompt ->
+                    UpdatePromptDialog(
+                        info = prompt,
+                        downloading = state.update.downloading,
+                        progress = state.update.progress,
+                        error = state.update.error,
+                        onUpdateNow = { vm.updateNowFromPrompt() },
+                        onDismiss = { vm.dismissUpdatePrompt() },
+                    )
+                }
+
                 state.message?.let { msg ->
                     LaunchedEffect(msg) {
                         delay(2400)
@@ -201,7 +213,7 @@ private fun ConnectPanel(state: UiState, vm: PcRemoteViewModel) {
         SectionCard {
             Text("PC 연결", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
             Text(
-                text = "PC에서 pc-iot-remote.exe를 실행하면 터미널에 QR 코드와 6자리 PIN이 표시됩니다. 같은 Wi‑Fi에서는 192.168.0.10:8765, 밖(LTE/5G)에서는 --tunnel로 표시되는 https://xxx.trycloudflare.com 주소를 입력하세요. QR은 카메라로 촬영하거나 사진에서 읽을 수 있습니다.",
+                text = "PC에서 pc-iot-remote.exe를 실행하면 터미널에 QR 코드와 6자리 PIN이 표시됩니다. 고정 도메인 https://remote.koharu.live 가 기본으로 입력되어 있고, 같은 Wi‑Fi에서는 192.168.0.10:8765, Quick Tunnel 은 https://xxx.trycloudflare.com 주소를 입력하세요. QR은 카메라로 촬영하거나 사진에서 읽을 수 있습니다.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -233,7 +245,7 @@ private fun ConnectPanel(state: UiState, vm: PcRemoteViewModel) {
                 onValueChange = vm::onServerUrlChange,
                 modifier = Modifier.fillMaxWidth(),
                 label = { Text("PC 주소") },
-                placeholder = { Text("192.168.0.12:8765 · https://xxx.trycloudflare.com") },
+                placeholder = { Text("https://remote.koharu.live · 192.168.0.12:8765") },
                 singleLine = true,
                 shape = RoundedCornerShape(12.dp),
                 colors = fieldColors,

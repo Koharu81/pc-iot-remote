@@ -264,6 +264,8 @@ pub struct AppState {
     pub tunnel_url: Mutex<Option<String>>,
     /// Configured external URL (Named Tunnel / Tailscale / reverse proxy).
     pub public_url: Mutex<Option<String>>,
+    /// True when the built-in fixed domain was explicitly turned off (`settings.set public_url ""`).
+    pub public_url_cleared: AtomicBool,
     /// Whether a Quick Tunnel is enabled/requested for this run.
     pub tunnel_enabled: AtomicBool,
     /// Per-client-IP PIN lockout (internet-facing connections).
@@ -303,6 +305,7 @@ impl AppState {
             config_path,
             tunnel_url: Mutex::new(None),
             public_url: Mutex::new(None),
+            public_url_cleared: AtomicBool::new(false),
             tunnel_enabled: AtomicBool::new(false),
             auth_throttle: AuthThrottle::new(),
             shutdown: Notify::new(),
@@ -349,6 +352,14 @@ impl AppState {
         self.public_url.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
+    pub fn set_public_url_cleared(&self, cleared: bool) {
+        self.public_url_cleared.store(cleared, Ordering::Relaxed);
+    }
+
+    pub fn public_url_cleared(&self) -> bool {
+        self.public_url_cleared.load(Ordering::Relaxed)
+    }
+
     /// Best external URL to hand to the phone: explicit public URL first, then Quick Tunnel.
     pub fn remote_url(&self) -> Option<String> {
         self.public_url().or_else(|| self.tunnel_url())
@@ -368,6 +379,7 @@ impl AppState {
             update_repo: Some(self.update_repo()),
             tunnel: self.tunnel_enabled(),
             public_url: self.public_url(),
+            public_url_cleared: self.public_url_cleared(),
         };
         update::save_config(&self.config_path, &cfg)
     }

@@ -14,9 +14,14 @@ pub struct Args {
     /// Expose this PC over the internet through a Cloudflare Quick Tunnel (`cloudflared`).
     pub tunnel: bool,
     /// User-supplied external URL (Cloudflare Named Tunnel / Tailscale / reverse proxy).
+    /// `Some("")` explicitly turns off the built-in fixed domain (`https://remote.koharu.live`).
     pub public_url: Option<String>,
     pub check_update: bool,
     pub update: bool,
+    /// Skip the automatic GitHub Releases check that runs on every launch.
+    pub no_update_check: bool,
+    /// On launch, only announce a newer release instead of auto-downloading and applying it.
+    pub no_auto_update: bool,
     pub help: bool,
     pub version: bool,
 }
@@ -37,6 +42,8 @@ impl Default for Args {
             public_url: None,
             check_update: false,
             update: false,
+            no_update_check: false,
+            no_auto_update: false,
             help: false,
             version: false,
         }
@@ -72,6 +79,8 @@ impl Args {
                 "--public-url" => args.public_url = Some(next_value(&mut iter, "--public-url")?),
                 "--check-update" => args.check_update = true,
                 "--update" => args.update = true,
+                "--no-update-check" => args.no_update_check = true,
+                "--no-auto-update" => args.no_auto_update = true,
                 "-h" | "--help" => args.help = true,
                 "-V" | "--version" => args.version = true,
                 other => return Err(format!("알 수 없는 옵션: {other} (--help 참고)")),
@@ -86,7 +95,7 @@ fn next_value<I: Iterator<Item = String>>(iter: &mut I, flag: &str) -> Result<St
 }
 
 pub fn help_text() -> &'static str {
-    "PC IoT Remote 3 — PC↔폰 로컬 WebSocket 리모컨\n\
+    "PC IoT Remote 6 — PC↔폰 로컬 WebSocket 리모컨\n\
      \n\
      사용법:\n\
        pc-iot-remote [옵션]\n\
@@ -105,10 +114,14 @@ pub fn help_text() -> &'static str {
        --wol-port <포트>       WOL UDP 포트 (기본 9)\n\
        --update-repo <o/r>     자동 업데이트 GitHub 저장소 (owner/repo, 설정에 저장)\n\
                                기본값: Koharu81/pc-iot-remote, 환경변수 PC_REMOTE_UPDATE_REPO\n\
+       --no-update-check       실행 시 자동 GitHub 릴리스 확인을 끔 (환경변수 PC_REMOTE_NO_UPDATE_CHECK=1)\n\
+       --no-auto-update        새 버전이 있으면 자동 적용하지 않고 알림만 (환경변수 PC_REMOTE_NO_AUTO_UPDATE=1)\n\
        --tunnel                Cloudflare Quick Tunnel(cloudflared)을 실행해 LTE/5G 외부 주소·QR 생성\n\
-                               환경변수 PC_REMOTE_TUNNEL=1·config.json 의 tunnel 로도 활성화\n\
+                               (기본 고정 도메인보다 우선) 환경변수 PC_REMOTE_TUNNEL=1·config.json tunnel 로도 활성화\n\
        --public-url <URL>      직접 운영하는 외부 주소(Cloudflare Named Tunnel·Tailscale·리버스 프록시)\n\
-                               예: https://remote.koharu.live · 환경변수 PC_REMOTE_PUBLIC_URL\n\
+                               미지정 시 기본 고정 도메인 https://remote.koharu.live\n\
+                               빈 문자열(\"\")이면 고정 도메인을 끄고 LAN 전용으로 실행\n\
+                               환경변수 PC_REMOTE_PUBLIC_URL\n\
        --check-update          최신 GitHub 릴리스를 확인하고 종료 (업데이트 있으면 종료 코드 1)\n\
        --update                최신 릴리스를 내려받아 검증하고 실행 파일을 교체·재시작 (Windows)\n\
        -V, --version           버전 출력\n\
@@ -229,9 +242,23 @@ mod tests {
 
     #[test]
     fn help_mentions_v2_flags() {
-        for flag in ["--update-repo", "--check-update", "--update", "--wol", "--pin", "--tunnel", "--public-url"] {
+        for flag in ["--update-repo", "--check-update", "--update", "--wol", "--pin", "--tunnel", "--public-url", "--no-update-check", "--no-auto-update"] {
             assert!(help_text().contains(flag), "{flag}");
         }
+    }
+
+    #[test]
+    fn parses_v6_no_update_flags() {
+        let a = Args::parse_from(Vec::<String>::new()).unwrap();
+        assert!(!a.no_update_check);
+        assert!(!a.no_auto_update);
+        assert!(a.public_url.is_none());
+        let a = Args::parse_from(vec!["--no-update-check".to_string(), "--no-auto-update".to_string()]).unwrap();
+        assert!(a.no_update_check);
+        assert!(a.no_auto_update);
+        // --public-url "" is kept as Some("") so the fixed domain can be turned off.
+        let a = Args::parse_from(vec!["--public-url".to_string(), String::new()]).unwrap();
+        assert_eq!(a.public_url.as_deref(), Some(""));
     }
 
     #[test]

@@ -33,6 +33,8 @@ import live.koharu.pcremote.ai.AiPlanner
 import live.koharu.pcremote.ai.DelayParser
 import live.koharu.pcremote.ai.PlannedAction
 import live.koharu.pcremote.net.ConnState
+import live.koharu.pcremote.update.UpdateInfo
+import kotlin.math.roundToInt
 
 @Composable
 fun SectionCard(
@@ -314,6 +316,78 @@ fun ConfirmActionDialog(
         dismissButton = {
             TextButton(onClick = onDismiss) {
                 Text("취소", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        },
+    )
+}
+
+/**
+ * v6 launch-time auto-update dialog: shown as soon as the startup GitHub Releases check finds
+ * a newer version — one tap downloads the APK, verifies SHA-256 and opens the package installer.
+ */
+@Composable
+fun UpdatePromptDialog(
+    info: UpdateInfo,
+    downloading: Boolean,
+    progress: Float?,
+    error: String?,
+    onUpdateNow: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val snippet = info.notes.trim().lines().filter { it.isNotBlank() }.take(6).joinToString("\n").take(360)
+    AlertDialog(
+        onDismissRequest = { if (!downloading) onDismiss() },
+        containerColor = MaterialTheme.colorScheme.surface,
+        shape = RoundedCornerShape(20.dp),
+        title = { Text("새 버전 v${info.latest}가 나왔어요!", fontWeight = FontWeight.Bold) },
+        text = {
+            Column {
+                Text(
+                    text = if (snippet.isNotEmpty()) snippet else "지금 업데이트를 누르면 내려받아 SHA-256 검증 후 설치 화면을 엽니다.",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodySmall,
+                    lineHeight = 18.sp,
+                    maxLines = 8,
+                )
+                if (downloading) {
+                    Column {
+                        ProgressBar(progress ?: 0f, Modifier.padding(top = 10.dp))
+                        Text(
+                            text = progress?.let { "다운로드 ${(it * 100).roundToInt()}%" } ?: "다운로드 중…",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.padding(top = 6.dp),
+                        )
+                    }
+                }
+                error?.let {
+                    Text(
+                        text = it,
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.padding(top = 8.dp),
+                    )
+                }
+                Text(
+                    text = "현재 v${info.current} · SHA-256 " + (if (info.sha256 != null) "검증 가능" else "체크섬 없음"),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.padding(top = 8.dp),
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onUpdateNow, enabled = !downloading) {
+                Text(
+                    text = if (downloading) "다운로드 중…" else "지금 업데이트",
+                    color = MaterialTheme.colorScheme.primary,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss, enabled = !downloading) {
+                Text("나중에", color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         },
     )

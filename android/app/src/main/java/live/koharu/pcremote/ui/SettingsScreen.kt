@@ -85,7 +85,7 @@ private fun UpdateCard(state: UiState, vm: PcRemoteViewModel) {
         },
     ) {
         Text(
-            text = "GitHub Releases의 최신 릴리스에서 ${UpdateManager.APK_ASSET} 를 내려받아 설치합니다. SHA256SUMS.txt 가 있으면 SHA-256을 검증합니다.",
+            text = "GitHub Releases의 최신 릴리스에서 ${UpdateManager.APK_ASSET} 를 내려받아 설치합니다. 앱을 열 때마다 자동으로 확인하며, 새 버전이 있으면 바로 안내합니다. SHA256SUMS.txt 가 있으면 SHA-256을 검증합니다.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )

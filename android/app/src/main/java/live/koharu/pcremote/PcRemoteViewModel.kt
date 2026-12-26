@@ -102,7 +102,12 @@ data class UpdateUi(
     val progress: Float? = null,
     val installing: Boolean = false,
     val notice: String? = null,
+    /** v6: newer release found by the launch-time check — drives the one-tap update dialog. */
+    val autoPrompt: UpdateInfo? = null,
 )
+
+/** v6 fixed domain: prefilled PC address on a fresh install (LAN IP / QR still override it). */
+const val DEFAULT_SERVER_URL = "https://remote.koharu.live"
 
 data class UiState(
     val serverUrl: String = "",
@@ -160,7 +165,7 @@ class PcRemoteViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _ui = MutableStateFlow(
         UiState(
-            serverUrl = prefs.getString("server_url", "") ?: "",
+            serverUrl = prefs.getString("server_url", "")?.takeIf { it.isNotBlank() } ?: DEFAULT_SERVER_URL,
             pin = prefs.getString("pin", "") ?: "",
             autonomy = AutonomyMode.fromKey(prefs.getString("autonomy", AutonomyMode.SAFE.key)),
             update = UpdateUi(repo = prefs.getString("update_repo", UpdateManager.DEFAULT_REPO) ?: UpdateManager.DEFAULT_REPO),
@@ -186,7 +191,6 @@ class PcRemoteViewModel(app: Application) : AndroidViewModel(app) {
     private var lastBigChangeAt = 0L
     private var lastRunSummary = ""
     private var aiTabVisible = false
-    private var silentUpdateChecked = false
     private var turnSeq = 1L
     private var tokenLimitLoaded = false
     private var tokenLimitValue: Int? = null
@@ -233,7 +237,6 @@ class PcRemoteViewModel(app: Application) : AndroidViewModel(app) {
                     )
                 }
                 _screen.update { it.copy(supported = "screen" in features) }
-                maybeSilentUpdateCheck()
             } else {
                 _ui.update {
                     it.copy(
@@ -353,6 +356,8 @@ class PcRemoteViewModel(app: Application) : AndroidViewModel(app) {
             client.connect(s.serverUrl, s.pin)
         }
         refreshAiStatus()
+        // v6: always check GitHub Releases once per launch (non-blocking; offline never throws).
+        checkUpdate(manual = false, startup = true)
     }
 
     // ------------------------------------------------------------ connection
@@ -368,7 +373,7 @@ class PcRemoteViewModel(app: Application) : AndroidViewModel(app) {
     fun connect() {
         val s = _ui.value
         if (s.serverUrl.isBlank()) {
-            _ui.update { it.copy(authError = "PC 주소를 입력하세요. 예: 192.168.0.12:8765") }
+            _ui.update { it.copy(authError = "PC 주소를 입력하세요. 예: $DEFAULT_SERVER_URL 또는 192.168.0.12:8765") }
             return
         }
         if (s.pin.isBlank()) {
@@ -1475,27 +1480,30 @@ class PcRemoteViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun maybeSilentUpdateCheck() {
-        if (silentUpdateChecked) return
-        silentUpdateChecked = true
-        val last = prefs.getLong("last_update_check", 0L)
-        if (System.currentTimeMillis() - last < 6 * 3600_000L) return
-        prefs.edit().putLong("last_update_check", System.currentTimeMillis()).apply()
-        checkUpdate(manual = false)
-    }
-
-    fun checkUpdate(manual: Boolean = true) {
+    fun checkUpdate(manual: Boolean = true, startup: Boolean = false) {
         val repo = _ui.value.update.repo.trim()
         if (!UpdateManager.isValidRepo(repo)) {
-            if (manual) toast("저장소는 owner/repo 형식이어야 합니다.")
-            _ui.update { it.copy(update = it.update.copy(error = "저장소 형식 오류 (owner/repo)")) }
+            if (manual) {
+                toast("저장소는 owner/repo 형식이어야 합니다.")
+                _ui.update { it.copy(update = it.update.copy(error = "저장소 형식 오류 (owner/repo)")) }
+            }
             return
         }
         if (_ui.value.update.checking) return
-        _ui.update { it.copy(update = it.update.copy(checking = true, error = null, notice = null)) }
+        _ui.update {
+            it.copy(
+                update = it.update.copy(
+                    checking = true,
+                    // Startup checks stay silent on failure/offline — never surface errors or toasts.
+                    error = if (manual) null else it.update.error,
+                    notice = if (manual) null else it.update.notice,
+                )
+            )
+        }
         viewModelScope.launch {
             val res = withContext(Dispatchers.IO) {
-                UpdateManager.check(repo, BuildConfig.VERSION_NAME, UpdateManager.httpClient())
+                runCatching { UpdateManager.check(repo, BuildConfig.VERSION_NAME, UpdateManager.httpClient()) }
+                    .getOrElse { Result.failure(it) }
             }
             res.fold(
                 onSuccess = { info ->
@@ -1506,6 +1514,7 @@ class PcRemoteViewModel(app: Application) : AndroidViewModel(app) {
                                 info = info,
                                 error = null,
                                 notice = if (info.available) "새 버전 v${info.latest} 이 있습니다." else "최신 버전입니다 (v${info.current}).",
+                                autoPrompt = if (info.available) info else it.update.autoPrompt,
                             )
                         )
                     }
@@ -1513,12 +1522,32 @@ class PcRemoteViewModel(app: Application) : AndroidViewModel(app) {
                 },
                 onFailure = { err ->
                     _ui.update {
-                        it.copy(update = it.update.copy(checking = false, error = err.message ?: "업데이트 확인 실패"))
+                        it.copy(
+                            update = it.update.copy(
+                                checking = false,
+                                error = if (manual) (err.message ?: "업데이트 확인 실패") else it.update.error,
+                            )
+                        )
                     }
                     if (manual) toast(err.message ?: "업데이트 확인 실패")
                 },
             )
         }
+    }
+
+    /** Close the launch-time "새 버전" dialog ("나중에"). */
+    fun dismissUpdatePrompt() {
+        _ui.update { it.copy(update = it.update.copy(autoPrompt = null)) }
+    }
+
+    /** One-tap "지금 업데이트" from the launch-time dialog: download, verify SHA-256, open installer. */
+    fun updateNowFromPrompt() {
+        val prompt = _ui.value.update.autoPrompt
+        if (prompt == null) return
+        if (_ui.value.update.info == null) {
+            _ui.update { it.copy(update = it.update.copy(info = prompt)) }
+        }
+        downloadAndInstallUpdate()
     }
 
     fun downloadAndInstallUpdate() {
@@ -1564,6 +1593,7 @@ class PcRemoteViewModel(app: Application) : AndroidViewModel(app) {
                                 downloading = false,
                                 progress = 1f,
                                 installing = true,
+                                autoPrompt = null,
                                 notice = if (info.sha256 != null) "SHA-256 검증 완료 — 설치 화면을 엽니다." else "다운로드 완료 — 설치 화면을 엽니다 (체크섬 없음).",
                             )
                         )

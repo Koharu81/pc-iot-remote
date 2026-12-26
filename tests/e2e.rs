@@ -16,6 +16,47 @@ const RECV_TIMEOUT: Duration = Duration::from_secs(8);
 
 type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
+/// Isolate `config.json` (XDG_CONFIG_HOME on Linux/macOS, APPDATA on Windows) in a temp folder
+/// and disable the v6 launch-time GitHub release check so tests stay offline/deterministic.
+fn isolate_config(cmd: &mut Command, tag: &str) {
+    let dir = std::env::temp_dir().join(format!("pc-remote-e2e-{tag}-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    cmd.env("XDG_CONFIG_HOME", &dir)
+        .env("APPDATA", &dir)
+        .env("PC_REMOTE_NO_UPDATE_CHECK", "1");
+}
+
+/// Spawn the real binary and collect stdout lines until `done(line)` is true or 5 s pass.
+fn spawn_and_collect(mut cmd: Command, stop_marker: &str) -> String {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn pc-iot-remote");
+    let stdout = child.stdout.take().expect("stdout piped");
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            let _ = tx.send(line);
+        }
+    });
+    let mut banner = String::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let Ok(line) = rx.recv_timeout(Duration::from_millis(200)) {
+            banner.push_str(&line);
+            banner.push('\n');
+            if line.contains(stop_marker) {
+                break;
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    banner
+}
+
 struct Server {
     child: Child,
     #[allow(dead_code)]
@@ -26,8 +67,10 @@ struct Server {
 impl Server {
     async fn start() -> Server {
         let exe = env!("CARGO_BIN_EXE_pc-iot-remote");
-        let mut child = Command::new(exe)
-            .args(["--host", "127.0.0.1", "--port", "0", "--pin", PIN, "--no-qr"])
+        let mut cmd = Command::new(exe);
+        cmd.args(["--host", "127.0.0.1", "--port", "0", "--pin", PIN, "--no-qr"]);
+        isolate_config(&mut cmd, "srv");
+        let mut child = cmd
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -700,35 +743,11 @@ async fn v2_agent_commands_over_websocket() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pairing_qr_uri_printed_in_terminal_qr() {
-    use std::process::Stdio;
     let exe = env!("CARGO_BIN_EXE_pc-iot-remote");
-    let mut child = Command::new(exe)
-        .args(["--host", "127.0.0.1", "--port", "0", "--pin", "482913", "--qr"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn");
-    let stdout = child.stdout.take().unwrap();
-    let (tx, rx) = std::sync::mpsc::channel::<String>();
-    std::thread::spawn(move || {
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            let _ = tx.send(line);
-        }
-    });
-    let mut banner = String::new();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline {
-        if let Ok(line) = rx.recv_timeout(Duration::from_millis(200)) {
-            banner.push_str(&line);
-            banner.push('\n');
-            if line.contains("Android 앱(live.koharu.pcremote)") {
-                break;
-            }
-        }
-    }
-    let _ = child.kill();
-    let _ = child.wait();
+    let mut cmd = Command::new(exe);
+    cmd.args(["--host", "127.0.0.1", "--port", "0", "--pin", "482913", "--qr"]);
+    isolate_config(&mut cmd, "qr");
+    let banner = spawn_and_collect(cmd, "Android 앱(live.koharu.pcremote)");
 
     let esperado = format!("pcremote://pair?host=127.0.0.1&port=");
     assert!(banner.contains(&esperado), "pairing uri missing:\n{banner}");
@@ -792,42 +811,14 @@ async fn connect_with_header(server: &Server, name: &'static str, value: &str) -
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tunnel_public_url_prints_external_url_and_qr() {
     let exe = env!("CARGO_BIN_EXE_pc-iot-remote");
-    // Isolate config.json so the test does not persist public_url to the real config.
-    let cfg_dir = std::env::temp_dir().join(format!("pc-remote-e2e-cfg-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&cfg_dir);
-    std::fs::create_dir_all(&cfg_dir).unwrap();
-    let mut child = Command::new(exe)
-        .args([
-            "--host", "127.0.0.1", "--port", "0", "--pin", "482913", "--qr",
-            "--public-url", "https://remote.koharu.live/",
-        ])
-        .env("XDG_CONFIG_HOME", &cfg_dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn");
-    let stdout = child.stdout.take().unwrap();
-    let (tx, rx) = std::sync::mpsc::channel::<String>();
-    std::thread::spawn(move || {
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            let _ = tx.send(line);
-        }
-    });
-    let mut banner = String::new();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline {
-        if let Ok(line) = rx.recv_timeout(Duration::from_millis(200)) {
-            banner.push_str(&line);
-            banner.push('\n');
-            if line.contains("5회 오답") {
-                break;
-            }
-        }
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-    let _ = std::fs::remove_dir_all(&cfg_dir);
+    // isolate_config sets XDG_CONFIG_HOME/APPDATA so the test never persists public_url to the real config.
+    let mut cmd = Command::new(exe);
+    cmd.args([
+        "--host", "127.0.0.1", "--port", "0", "--pin", "482913", "--qr",
+        "--public-url", "https://remote.koharu.live/",
+    ]);
+    isolate_config(&mut cmd, "tunnel");
+    let banner = spawn_and_collect(cmd, "5회 오답");
 
     assert!(
         banner.contains("외부 접속 주소 (LTE/5G · 인터넷): https://remote.koharu.live"),
@@ -839,6 +830,68 @@ async fn tunnel_public_url_prints_external_url_and_qr() {
     );
     assert!(banner.contains("https://remote.koharu.live/?pin=482913"), "pwa external url missing:\n{banner}");
     assert!(banner.contains("\x1b[40m"), "external ANSI QR missing:\n{banner}");
+    // Explicit --public-url is not the built-in default.
+    assert!(!banner.contains("기본 고정 도메인"), "explicit url must not be marked default:\n{banner}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v6_default_fixed_domain_banner_without_flags() {
+    let exe = env!("CARGO_BIN_EXE_pc-iot-remote");
+    let mut cmd = Command::new(exe);
+    cmd.args(["--host", "127.0.0.1", "--port", "0", "--pin", "482913", "--qr"]);
+    isolate_config(&mut cmd, "default-domain");
+    let banner = spawn_and_collect(cmd, "5회 오답");
+
+    assert!(
+        banner.contains("외부 접속 주소 (LTE/5G · 인터넷): https://remote.koharu.live"),
+        "default fixed domain missing:\n{banner}"
+    );
+    assert!(banner.contains("기본 고정 도메인"), "default marker missing:\n{banner}");
+    let expected_uri = format!(
+        "pcremote://pair?url=https%3A%2F%2Fremote.koharu.live&pin=482913&ver={}",
+        env!("CARGO_PKG_VERSION")
+    );
+    assert!(banner.contains(&expected_uri), "v6 external pairing uri missing ({expected_uri}):\n{banner}");
+    assert!(banner.contains("https://remote.koharu.live/?pin=482913"), "pwa external url missing:\n{banner}");
+    assert!(banner.contains("\x1b[40m"), "external ANSI QR missing:\n{banner}");
+    // LAN pairing still works alongside the fixed domain.
+    assert!(banner.contains("pcremote://pair?host=127.0.0.1&port="), "LAN pairing uri missing:\n{banner}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v6_public_url_empty_clears_fixed_domain_and_persists() {
+    let exe = env!("CARGO_BIN_EXE_pc-iot-remote");
+    let cfg_dir = std::env::temp_dir().join(format!("pc-remote-e2e-cleared-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&cfg_dir);
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+
+    let mut cmd = Command::new(exe);
+    cmd.args(["--host", "127.0.0.1", "--port", "0", "--pin", "482913", "--qr", "--public-url", ""]);
+    cmd.env("XDG_CONFIG_HOME", &cfg_dir)
+        .env("APPDATA", &cfg_dir)
+        .env("PC_REMOTE_NO_UPDATE_CHECK", "1");
+    let banner = spawn_and_collect(cmd, "Android 앱(live.koharu.pcremote)");
+    assert!(
+        !banner.contains("외부 접속 주소"),
+        "--public-url \"\" must turn the fixed domain off:\n{banner}"
+    );
+    assert!(!banner.contains("pcremote://pair?url="), "external pairing uri must be gone:\n{banner}");
+    // Persisted as "public_url": "" so the next plain launch stays LAN-only.
+    let saved = std::fs::read_to_string(cfg_dir.join("pc-iot-remote").join("config.json"))
+        .expect("config.json should be written");
+    assert!(saved.contains("\"public_url\":\"\""), "saved config: {saved}");
+
+    let mut cmd = Command::new(exe);
+    cmd.args(["--host", "127.0.0.1", "--port", "0", "--pin", "482913", "--qr"]);
+    cmd.env("XDG_CONFIG_HOME", &cfg_dir)
+        .env("APPDATA", &cfg_dir)
+        .env("PC_REMOTE_NO_UPDATE_CHECK", "1");
+    let banner2 = spawn_and_collect(cmd, "Android 앱(live.koharu.pcremote)");
+    assert!(
+        !banner2.contains("외부 접속 주소"),
+        "a plain relaunch must keep the cleared setting:\n{banner2}"
+    );
+    let _ = std::fs::remove_dir_all(&cfg_dir);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -1,0 +1,76 @@
+package live.koharu.pcremote
+
+import live.koharu.pcremote.update.UpdateManager
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class UpdateManagerTest {
+
+    @Test
+    fun semverComparisonForV6Upgrade() {
+        // 3.x installs must see the 6.0.0 release as newer (launch-time update prompt).
+        assertTrue(UpdateManager.compareVersions("3.0.0", "6.0.0") < 0)
+        assertTrue(UpdateManager.compareVersions("3.2.0", "6.0.0") < 0)
+        assertTrue(UpdateManager.compareVersions("5.9.9", "6.0.0") < 0)
+        // v6 is the latest itself.
+        assertEquals(0, UpdateManager.compareVersions("6.0.0", "6.0.0"))
+        assertEquals(0, UpdateManager.compareVersions("v6.0.0", "6.0.0"))
+        // A later release is newer.
+        assertTrue(UpdateManager.compareVersions("6.1.0", "6.0.0") > 0)
+        assertTrue(UpdateManager.compareVersions("6.0.1", "6.0.0") > 0)
+        assertTrue(UpdateManager.compareVersions("7.0.0", "6.0.0") > 0)
+        // Numeric, not lexical: 6.10.0 > 6.9.0.
+        assertTrue(UpdateManager.compareVersions("6.10.0", "6.9.0") > 0)
+    }
+
+    @Test
+    fun parseReleaseFlagsAvailableUpdateAndAsset() {
+        val json = """
+            {
+              "tag_name": "v6.0.0",
+              "name": "PC IoT Remote v6.0.0",
+              "body": "고정 도메인 + 실행 시 자동 업데이트",
+              "html_url": "https://github.com/Koharu81/pc-iot-remote/releases/tag/v6.0.0",
+              "assets": [
+                {"name": "pc-iot-remote.apk", "browser_download_url": "https://example.invalid/pc-iot-remote.apk", "size": 1234},
+                {"name": "SHA256SUMS.txt", "browser_download_url": "https://example.invalid/SHA256SUMS.txt", "size": 90}
+              ]
+            }
+        """.trimIndent()
+        val sums = "a".repeat(64) + "  pc-iot-remote.apk\n"
+
+        // Old 3.2.0 install → update available, download URL + verified checksum.
+        val fromV3 = UpdateManager.parseRelease(json, "3.2.0", sums)
+        assertTrue(fromV3.available)
+        assertEquals("6.0.0", fromV3.latest)
+        assertEquals("https://example.invalid/pc-iot-remote.apk", fromV3.downloadUrl)
+        assertEquals("a".repeat(64), fromV3.sha256)
+        assertTrue(fromV3.verifiedSource)
+
+        // Already on 6.0.0 → nothing to prompt.
+        val onV6 = UpdateManager.parseRelease(json, "6.0.0", sums)
+        assertFalse(onV6.available)
+        assertNull(onV6.sha256)
+
+        // Older release published as "latest" → no downgrade prompt.
+        val older = UpdateManager.parseRelease("""{"tag_name":"v5.0.0","assets":[]}""", "6.0.0")
+        assertFalse(older.available)
+    }
+
+    @Test
+    fun releaseNotFoundMessageIsRejected() {
+        val failed = runCatching { UpdateManager.parseRelease("""{"message":"Not Found"}""", "6.0.0") }
+        assertTrue(failed.isFailure)
+    }
+
+    @Test
+    fun parseSumsPicksOnlyMatchingAsset() {
+        val apkHash = "b".repeat(64)
+        val sums = "c".repeat(64) + "  pc-iot-remote.exe\n" + apkHash + " *pc-iot-remote.apk\n"
+        assertEquals(apkHash, UpdateManager.parseSums(sums, "pc-iot-remote.apk"))
+        assertNull(UpdateManager.parseSums(sums, "other.apk"))
+    }
+}

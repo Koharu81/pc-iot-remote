@@ -18,6 +18,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub const INSTALL_HINT: &str = "cloudflared가 없습니다. 설치: winget install --id Cloudflare.cloudflared -e (또는 https://github.com/cloudflare/cloudflared/releases/latest)";
+/// Built-in external address (fixed domain) advertised when the user has neither
+/// overridden it (`--public-url <URL>` / `PC_REMOTE_PUBLIC_URL` / `config.json`) nor
+/// turned it off (`--public-url ""` / `settings.set public_url ""`).
+pub const DEFAULT_PUBLIC_URL: &str = "https://remote.koharu.live";
 const TRYCLOUDFLARE_SUFFIX: &str = ".trycloudflare.com";
 
 /// Percent-encode a query parameter value (RFC 3986 unreserved characters stay).
@@ -70,7 +74,7 @@ pub fn extract_tunnel_url(line: &str) -> Option<String> {
     None
 }
 
-/// External pairing URI understood by Android v3.2.0+ (`QrPayload`).
+/// External pairing URI understood by Android v3.2.0+ (`QrPayload`); v6.0.0 emits `ver=6.0.0`.
 pub fn external_pairing_uri(url: &str, pin: &str, version: &str) -> String {
     format!(
         "pcremote://pair?url={}&pin={}&ver={}",
@@ -331,17 +335,23 @@ mod tests {
 
     #[test]
     fn external_pairing_uri_percent_encodes_url() {
-        let uri = external_pairing_uri("https://brave-tiger-4821.trycloudflare.com/", "482913", "3.2.0");
+        let uri = external_pairing_uri("https://brave-tiger-4821.trycloudflare.com/", "482913", "6.0.0");
         assert_eq!(
             uri,
-            "pcremote://pair?url=https%3A%2F%2Fbrave-tiger-4821.trycloudflare.com&pin=482913&ver=3.2.0"
+            "pcremote://pair?url=https%3A%2F%2Fbrave-tiger-4821.trycloudflare.com&pin=482913&ver=6.0.0"
         );
-        let custom = external_pairing_uri("https://remote.koharu.live:8443/a b", "482913", "3.2.0");
+        let custom = external_pairing_uri("https://remote.koharu.live:8443/a b", "482913", "6.0.0");
         assert_eq!(
             custom,
-            "pcremote://pair?url=https%3A%2F%2Fremote.koharu.live%3A8443%2Fa%20b&pin=482913&ver=3.2.0"
+            "pcremote://pair?url=https%3A%2F%2Fremote.koharu.live%3A8443%2Fa%20b&pin=482913&ver=6.0.0"
         );
         assert_eq!(percent_encode("a-b_c.d~"), "a-b_c.d~");
+        // v6 default fixed domain pairing URI.
+        let fixed = external_pairing_uri(crate::tunnel::DEFAULT_PUBLIC_URL, "482913", "6.0.0");
+        assert_eq!(
+            fixed,
+            "pcremote://pair?url=https%3A%2F%2Fremote.koharu.live&pin=482913&ver=6.0.0"
+        );
     }
 
     #[test]
