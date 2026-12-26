@@ -11,19 +11,20 @@ class UpdateManagerTest {
 
     @Test
     fun semverComparisonForV6Upgrade() {
-        // 3.x and v6 installs must see the 7.0.0 release as newer (launch-time update prompt).
-        assertTrue(UpdateManager.compareVersions("3.0.0", "7.0.0") < 0)
-        assertTrue(UpdateManager.compareVersions("3.2.0", "7.0.0") < 0)
-        assertTrue(UpdateManager.compareVersions("5.9.9", "7.0.0") < 0)
-        assertTrue(UpdateManager.compareVersions("6.0.0", "7.0.0") < 0)
-        // v7 is the latest itself.
-        assertEquals(0, UpdateManager.compareVersions("7.0.0", "7.0.0"))
-        assertEquals(0, UpdateManager.compareVersions("v7.0.0", "7.0.0"))
+        // 3.x / v6 / v7.0.0 installs must see the 7.1.0 release as newer (launch-time update prompt).
+        assertTrue(UpdateManager.compareVersions("3.0.0", "7.1.0") < 0)
+        assertTrue(UpdateManager.compareVersions("3.2.0", "7.1.0") < 0)
+        assertTrue(UpdateManager.compareVersions("5.9.9", "7.1.0") < 0)
+        assertTrue(UpdateManager.compareVersions("6.0.0", "7.1.0") < 0)
+        assertTrue(UpdateManager.compareVersions("7.0.0", "7.1.0") < 0)
+        // v7.1.0 is the latest itself.
+        assertEquals(0, UpdateManager.compareVersions("7.1.0", "7.1.0"))
+        assertEquals(0, UpdateManager.compareVersions("v7.1.0", "7.1.0"))
         // A later release is newer.
+        assertTrue(UpdateManager.compareVersions("7.2.0", "7.1.0") > 0)
+        assertTrue(UpdateManager.compareVersions("7.1.1", "7.1.0") > 0)
+        assertTrue(UpdateManager.compareVersions("8.0.0", "7.1.0") > 0)
         assertTrue(UpdateManager.compareVersions("7.1.0", "7.0.0") > 0)
-        assertTrue(UpdateManager.compareVersions("7.0.1", "7.0.0") > 0)
-        assertTrue(UpdateManager.compareVersions("8.0.0", "7.0.0") > 0)
-        assertTrue(UpdateManager.compareVersions("7.0.0", "6.0.0") > 0)
         // Numeric, not lexical: 6.10.0 > 6.9.0.
         assertTrue(UpdateManager.compareVersions("6.10.0", "6.9.0") > 0)
     }
@@ -32,10 +33,10 @@ class UpdateManagerTest {
     fun parseReleaseFlagsAvailableUpdateAndAsset() {
         val json = """
             {
-              "tag_name": "v7.0.0",
-              "name": "PC IoT Remote v7.0.0",
-              "body": "실행 시 자동 업데이트 테스트 릴리스",
-              "html_url": "https://github.com/Koharu81/pc-iot-remote/releases/tag/v7.0.0",
+              "tag_name": "v7.1.0",
+              "name": "PC IoT Remote v7.1.0",
+              "body": "앱 실행 라우팅 수정 릴리스",
+              "html_url": "https://github.com/Koharu81/pc-iot-remote/releases/tag/v7.1.0",
               "assets": [
                 {"name": "pc-iot-remote.apk", "browser_download_url": "https://example.invalid/pc-iot-remote.apk", "size": 1234},
                 {"name": "SHA256SUMS.txt", "browser_download_url": "https://example.invalid/SHA256SUMS.txt", "size": 90}
@@ -47,18 +48,23 @@ class UpdateManagerTest {
         // Old 3.2.0 install → update available, download URL + verified checksum.
         val fromV3 = UpdateManager.parseRelease(json, "3.2.0", sums)
         assertTrue(fromV3.available)
-        assertEquals("7.0.0", fromV3.latest)
+        assertEquals("7.1.0", fromV3.latest)
         assertEquals("https://example.invalid/pc-iot-remote.apk", fromV3.downloadUrl)
         assertEquals("a".repeat(64), fromV3.sha256)
         assertTrue(fromV3.verifiedSource)
 
-        // v6 install → 7.0.0 is available.
+        // v6 install → 7.1.0 is available.
         val fromV6 = UpdateManager.parseRelease(json, "6.0.0", sums)
         assertTrue(fromV6.available)
-        assertEquals("7.0.0", fromV6.latest)
+        assertEquals("7.1.0", fromV6.latest)
 
-        // Already on 7.0.0 → nothing to prompt.
-        val onV7 = UpdateManager.parseRelease(json, "7.0.0", sums)
+        // v7.0.0 install → 7.1.0 is available (the live v7.0.0 auto-update path).
+        val fromV7 = UpdateManager.parseRelease(json, "7.0.0", sums)
+        assertTrue(fromV7.available)
+        assertEquals("7.1.0", fromV7.latest)
+
+        // Already on 7.1.0 → nothing to prompt.
+        val onV7 = UpdateManager.parseRelease(json, "7.1.0", sums)
         assertFalse(onV7.available)
         assertNull(onV7.sha256)
 

@@ -169,6 +169,71 @@ class LocalIntentRouterTest {
         assertTrue(all.notificationSummarize)
     }
 
+    // ------------------------------------------------------------ app launch / URL open (v7.1.0)
+
+    @Test
+    fun appLaunchAliasesRouteDeterministically() {
+        val discord = route("디스코드 열어줘")!!
+        assertEquals("app", discord.matchedBy)
+        assertEquals(1, discord.actions.size)
+        assertEquals("app.launch", discord.actions[0].cmd)
+        assertEquals("discord", discord.actions[0].args.getString("target"))
+
+        assertEquals("discord", route("디코 켜줘")!!.actions[0].args.getString("target"))
+        assertEquals("discord", route("Discord 실행해줘")!!.actions[0].args.getString("target"))
+        assertEquals("discord", route("디스코드를 열어줘")!!.actions[0].args.getString("target"))
+        assertEquals("chrome", route("크롬 실행해줘")!!.actions[0].args.getString("target"))
+        assertEquals("chrome", route("크롬 켜줘")!!.actions[0].args.getString("target"))
+        assertEquals("msedge", route("엣지 열어줘")!!.actions[0].args.getString("target"))
+        assertEquals("kakaotalk", route("카카오톡 열어")!!.actions[0].args.getString("target"))
+        assertEquals("notepad", route("메모장 켜줘")!!.actions[0].args.getString("target"))
+        assertEquals("calc", route("계산기 띄워줘")!!.actions[0].args.getString("target"))
+        assertEquals("ms-settings:", route("설정 열어줘")!!.actions[0].args.getString("target"))
+        // "파일 탐색기" / "브이에스코드" contain file/code words but are explicit app aliases
+        assertEquals("explorer", route("파일 탐색기 열어줘")!!.actions[0].args.getString("target"))
+        assertEquals("code", route("브이에스코드 열어줘")!!.actions[0].args.getString("target"))
+
+        // Unknown app names still become app.launch (never left for Nano to pick fs.list)
+        val unknown = route("포토샵 열어줘")!!
+        assertEquals("app", unknown.matchedBy)
+        assertEquals("app.launch", unknown.actions[0].cmd)
+        assertEquals("포토샵", unknown.actions[0].args.getString("target"))
+        assertEquals("티스토리", route("티스토리 실행해줘")!!.actions[0].args.getString("target"))
+    }
+
+    @Test
+    fun websiteAliasesOpenUrls() {
+        val yt = route("유튜브 틀어줘")!!
+        assertEquals("url", yt.matchedBy)
+        assertEquals("url.open", yt.actions[0].cmd)
+        assertEquals("https://www.youtube.com", yt.actions[0].args.getString("url"))
+        assertEquals("https://github.com", route("깃허브 열어줘")!!.actions[0].args.getString("url"))
+        assertEquals("https://www.naver.com", route("네이버 열어줘")!!.actions[0].args.getString("url"))
+        assertEquals("https://chzzk.naver.com", route("치지직 켜줘")!!.actions[0].args.getString("url"))
+        assertEquals("https://www.sooplive.co.kr", route("숲 열어줘")!!.actions[0].args.getString("url"))
+    }
+
+    @Test
+    fun fileAndFolderRequestsAreNotHijackedAsAppLaunch() {
+        for (q in listOf(
+            "test.txt 파일 열어줘",
+            "바탕화면 폴더 열어줘",
+            "다운로드 폴더 열어줘",
+            "문서 폴더 열어",
+            "notes.pdf 열어줘",
+            "C:\\Users\\koharu\\Desktop 열어줘",
+            "https://example.com/a.html 열어줘",
+            "바탕화면 열어줘",
+        )) {
+            assertNull("hijacked as app.launch: $q", LocalIntentRouter.appLaunchIntent(q))
+            val r = route(q)
+            assertTrue(
+                "hijacked route: $q -> ${r?.actions?.firstOrNull()?.cmd}",
+                r == null || r.actions.none { it.cmd == "app.launch" || it.cmd == "url.open" },
+            )
+        }
+    }
+
     // ------------------------------------------------------------ non-commands fall through to the model
 
     @Test

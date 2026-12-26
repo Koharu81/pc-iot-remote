@@ -1195,18 +1195,18 @@ mod tests {
     fn startup_update_decision_table() {
         use StartupUpdateAction::*;
         // newer version triggers auto-apply by default
-        assert_eq!(startup_update_action(false, false, "7.0.0", "7.0.1"), AutoApply);
-        assert_eq!(startup_update_action(false, false, "7.0.0", "8.0.0"), AutoApply);
+        assert_eq!(startup_update_action(false, false, "7.1.0", "7.1.1"), AutoApply);
+        assert_eq!(startup_update_action(false, false, "7.1.0", "8.0.0"), AutoApply);
         // equal / older skip
-        assert_eq!(startup_update_action(false, false, "7.0.0", "7.0.0"), Skip);
-        assert_eq!(startup_update_action(false, false, "7.0.0", "3.2.0"), Skip);
-        assert_eq!(startup_update_action(false, false, "7.0.0", "6.0.0"), Skip);
+        assert_eq!(startup_update_action(false, false, "7.1.0", "7.1.0"), Skip);
+        assert_eq!(startup_update_action(false, false, "7.1.0", "3.2.0"), Skip);
+        assert_eq!(startup_update_action(false, false, "7.1.0", "6.0.0"), Skip);
         // --no-update-check skips even when a newer release exists
-        assert_eq!(startup_update_action(true, false, "7.0.0", "9.9.9"), Skip);
+        assert_eq!(startup_update_action(true, false, "7.1.0", "9.9.9"), Skip);
         // --no-auto-update notifies only
-        assert_eq!(startup_update_action(false, true, "7.0.0", "9.9.9"), NotifyOnly);
-        assert_eq!(startup_update_action(false, true, "7.0.0", "7.0.0"), Skip);
-        assert_eq!(startup_update_action(true, true, "7.0.0", "9.9.9"), Skip);
+        assert_eq!(startup_update_action(false, true, "7.1.0", "9.9.9"), NotifyOnly);
+        assert_eq!(startup_update_action(false, true, "7.1.0", "7.1.0"), Skip);
+        assert_eq!(startup_update_action(true, true, "7.1.0", "9.9.9"), Skip);
     }
 
     #[test]
@@ -1218,31 +1218,31 @@ mod tests {
                 Ok(format!("{}  pc-iot-remote.exe\n", "a".repeat(64)).into_bytes())
             }
         };
-        let (action, check) = startup_check_for("Koharu81/pc-iot-remote", "7.0.0", false, false, &fetcher_newer)
+        let (action, check) = startup_check_for("Koharu81/pc-iot-remote", "7.1.0", false, false, &fetcher_newer)
             .unwrap()
             .expect("newer release should trigger");
         assert_eq!(action, StartupUpdateAction::AutoApply);
         assert_eq!(check.latest, "9.9.9");
         assert!(check.available);
 
-        let (action, _) = startup_check_for("Koharu81/pc-iot-remote", "7.0.0", false, true, &fetcher_newer)
+        let (action, _) = startup_check_for("Koharu81/pc-iot-remote", "7.1.0", false, true, &fetcher_newer)
             .unwrap()
             .expect("notify only");
         assert_eq!(action, StartupUpdateAction::NotifyOnly);
 
         // --no-update-check never touches the network.
         let no_fetch = |_: &str| -> Result<Vec<u8>, String> { Err("network must not be called".into()) };
-        assert!(startup_check_for("Koharu81/pc-iot-remote", "7.0.0", true, false, &no_fetch).unwrap().is_none());
+        assert!(startup_check_for("Koharu81/pc-iot-remote", "7.1.0", true, false, &no_fetch).unwrap().is_none());
 
         // same / older release -> nothing to announce.
-        let fetcher_same = |_: &str| -> Result<Vec<u8>, String> { Ok(release_json("v7.0.0")) };
-        assert!(startup_check_for("Koharu81/pc-iot-remote", "7.0.0", false, false, &fetcher_same).unwrap().is_none());
+        let fetcher_same = |_: &str| -> Result<Vec<u8>, String> { Ok(release_json("v7.1.0")) };
+        assert!(startup_check_for("Koharu81/pc-iot-remote", "7.1.0", false, false, &fetcher_same).unwrap().is_none());
         let fetcher_old = |_: &str| -> Result<Vec<u8>, String> { Ok(release_json("v6.0.0")) };
-        assert!(startup_check_for("Koharu81/pc-iot-remote", "7.0.0", false, false, &fetcher_old).unwrap().is_none());
+        assert!(startup_check_for("Koharu81/pc-iot-remote", "7.1.0", false, false, &fetcher_old).unwrap().is_none());
 
         // offline -> Err (caller logs one line and keeps serving).
         let offline = |_: &str| -> Result<Vec<u8>, String> { Err("Could not resolve host".into()) };
-        assert!(startup_check_for("Koharu81/pc-iot-remote", "7.0.0", false, false, &offline).is_err());
+        assert!(startup_check_for("Koharu81/pc-iot-remote", "7.1.0", false, false, &offline).is_err());
     }
 
     #[test]

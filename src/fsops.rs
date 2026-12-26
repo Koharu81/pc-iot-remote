@@ -31,19 +31,90 @@ pub fn home_dir() -> Option<PathBuf> {
     std::env::var("HOME").ok().filter(|h| !h.is_empty()).map(PathBuf::from)
 }
 
+/// Resolve a spoken Korean/English special-folder prefix (v7.1.0) under [profile].
+/// `바탕화면/hello.txt` → `<profile>/Desktop/hello.txt`, `다운로드` → `<profile>/Downloads`,
+/// `문서/notes.md` → `<profile>/Documents/notes.md`, `~/test.txt` → `<profile>/test.txt` …
+/// [exists] lets tests inject a mock filesystem. Returns `None` when the first component
+/// is not a special-folder name, so ordinary relative paths keep their old meaning.
+pub(crate) fn resolve_special_folder(raw: &str, profile: &Path, exists: &dyn Fn(&Path) -> bool) -> Option<PathBuf> {
+    let trimmed = raw.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed == "~" {
+        return Some(profile.to_path_buf());
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix("~\\")) {
+        let mut p = profile.to_path_buf();
+        for part in rest.split(['/', '\\']).filter(|s| !s.is_empty()) {
+            p.push(part);
+        }
+        return Some(p);
+    }
+    let (head, rest) = match trimmed.find(['/', '\\']) {
+        Some(i) => (&trimmed[..i], Some(&trimmed[i + 1..])),
+        None => (trimmed, None),
+    };
+    let key: String = head
+        .trim()
+        .to_lowercase()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    let (candidates, default_idx): (Vec<PathBuf>, usize) = match key.as_str() {
+        "바탕화면" | "데스크톱" | "데스크탑" | "desktop" => (
+            vec![
+                profile.join("OneDrive").join("Desktop"),
+                profile.join("OneDrive").join("바탕화면"),
+                profile.join("Desktop"),
+                profile.join("바탕화면"),
+            ],
+            2, // neither exists → USERPROFILE\Desktop
+        ),
+        "다운로드" | "downloads" | "download" => (vec![profile.join("Downloads"), profile.join("다운로드")], 0),
+        "문서" | "내문서" | "documents" | "document" | "docs" => (
+            vec![
+                profile.join("Documents"),
+                profile.join("OneDrive").join("Documents"),
+                profile.join("문서"),
+            ],
+            0,
+        ),
+        "사진" | "그림" | "pictures" | "photos" | "photo" => (
+            vec![profile.join("Pictures"), profile.join("OneDrive").join("Pictures")],
+            0,
+        ),
+        "음악" | "music" => (vec![profile.join("Music")], 0),
+        "동영상" | "비디오" | "videos" | "video" => (vec![profile.join("Videos")], 0),
+        "홈" | "home" => (vec![profile.to_path_buf()], 0),
+        _ => return None,
+    };
+    // Prefer a folder that actually exists (OneDrive-redirected Desktop etc.);
+    // fall back to the plain English Windows default.
+    let mut out = candidates
+        .iter()
+        .find(|p| exists(p))
+        .cloned()
+        .unwrap_or_else(|| candidates[default_idx].clone());
+    if let Some(rest) = rest {
+        for part in rest.split(['/', '\\']).filter(|s| !s.is_empty() && *s != ".") {
+            out.push(part);
+        }
+    }
+    Some(out)
+}
+
 pub fn expand_path(raw: &str) -> Result<PathBuf, CmdError> {
     let trimmed = raw.trim().trim_matches('"');
     if trimmed.is_empty() {
         return Err(CmdError::invalid("path 가 비어 있습니다."));
     }
-    let expanded = if trimmed == "~" {
-        home_dir().ok_or_else(|| CmdError::new("io_error", "홈 디렉터리를 찾지 못했습니다."))?
-    } else if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix("~\\")) {
-        home_dir()
-            .ok_or_else(|| CmdError::new("io_error", "홈 디렉터리를 찾지 못했습니다."))?
-            .join(rest)
-    } else {
-        PathBuf::from(trimmed)
+    let special = home_dir()
+        .as_deref()
+        .and_then(|p| resolve_special_folder(trimmed, p, &|path| path.exists()));
+    let expanded = match special {
+        Some(p) => p,
+        None => PathBuf::from(trimmed),
     };
     Ok(std::path::absolute(&expanded).unwrap_or(expanded))
 }
@@ -415,6 +486,520 @@ pub fn url_open(args: &Value) -> Result<Value, CmdError> {
     Ok(json!({ "url": url }))
 }
 
+// ---------------------------------------------------------------------------
+// app.launch target resolution (v7.1.0)
+// ---------------------------------------------------------------------------
+
+/// Alias table: (normalized key — lowercase, no spaces) → (canonical target, Start Menu hint).
+#[cfg_attr(not(windows), allow(dead_code))]
+const APP_ALIASES: &[(&str, &str, &str)] = &[
+    ("디스코드", "discord", "Discord"),
+    ("디코", "discord", "Discord"),
+    ("discord", "discord", "Discord"),
+    ("크롬", "chrome", "Google Chrome"),
+    ("크롬브라우저", "chrome", "Google Chrome"),
+    ("구글크롬", "chrome", "Google Chrome"),
+    ("chrome", "chrome", "Google Chrome"),
+    ("googlechrome", "chrome", "Google Chrome"),
+    ("엣지", "msedge", "Microsoft Edge"),
+    ("edge", "msedge", "Microsoft Edge"),
+    ("msedge", "msedge", "Microsoft Edge"),
+    ("마이크로소프트엣지", "msedge", "Microsoft Edge"),
+    ("microsoftedge", "msedge", "Microsoft Edge"),
+    ("카카오톡", "kakaotalk", "KakaoTalk"),
+    ("카톡", "kakaotalk", "KakaoTalk"),
+    ("kakaotalk", "kakaotalk", "KakaoTalk"),
+    ("kakao", "kakaotalk", "KakaoTalk"),
+    ("메모장", "notepad", "Notepad"),
+    ("notepad", "notepad", "Notepad"),
+    ("계산기", "calc", "Calculator"),
+    ("calc", "calc", "Calculator"),
+    ("calculator", "calc", "Calculator"),
+    ("그림판", "mspaint", "Paint"),
+    ("mspaint", "mspaint", "Paint"),
+    ("paint", "mspaint", "Paint"),
+    ("탐색기", "explorer", "File Explorer"),
+    ("파일탐색기", "explorer", "File Explorer"),
+    ("윈도우탐색기", "explorer", "File Explorer"),
+    ("explorer", "explorer", "File Explorer"),
+    ("작업관리자", "taskmgr", "Task Manager"),
+    ("taskmgr", "taskmgr", "Task Manager"),
+    ("taskmanager", "taskmgr", "Task Manager"),
+    ("설정", "ms-settings:", "Settings"),
+    ("윈도우설정", "ms-settings:", "Settings"),
+    ("windowssettings", "ms-settings:", "Settings"),
+    ("터미널", "wt", "Windows Terminal"),
+    ("terminal", "wt", "Windows Terminal"),
+    ("wt", "wt", "Windows Terminal"),
+    ("windowsterminal", "wt", "Windows Terminal"),
+    ("파워쉘", "powershell", "PowerShell"),
+    ("파워셸", "powershell", "PowerShell"),
+    ("powershell", "powershell", "PowerShell"),
+    ("cmd", "cmd", "Command Prompt"),
+    ("명령프롬프트", "cmd", "Command Prompt"),
+    ("commandprompt", "cmd", "Command Prompt"),
+    ("vscode", "code", "Visual Studio Code"),
+    ("브이에스코드", "code", "Visual Studio Code"),
+    ("비주얼스튜디오코드", "code", "Visual Studio Code"),
+    ("visualstudiocode", "code", "Visual Studio Code"),
+    ("스팀", "steam", "Steam"),
+    ("steam", "steam", "Steam"),
+    ("스포티파이", "spotify", "Spotify"),
+    ("spotify", "spotify", "Spotify"),
+    ("노션", "notion", "Notion"),
+    ("notion", "notion", "Notion"),
+    ("슬랙", "slack", "Slack"),
+    ("slack", "slack", "Slack"),
+    ("옵시디언", "obsidian", "Obsidian"),
+    ("obsidian", "obsidian", "Obsidian"),
+    ("텔레그램", "telegram", "Telegram"),
+    ("telegram", "telegram", "Telegram"),
+];
+
+/// Lowercase key with quotes/whitespace removed and a trailing `.exe` stripped.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn app_key(raw: &str) -> String {
+    let mut s: String = raw
+        .trim()
+        .trim_matches(|c| matches!(c, '"' | '\'' | '“' | '”' | '‘' | '’'))
+        .to_lowercase();
+    if let Some(stripped) = s.strip_suffix(".exe") {
+        s = stripped.to_string();
+    }
+    s.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn strip_korean_particle(key: &str) -> Option<&str> {
+    for suffix in ["으로", "에서", "로", "를", "을", "이", "가", "은", "는", "도", "만", "좀"] {
+        if let Some(rest) = key.strip_suffix(suffix) {
+            if rest.chars().count() >= 2 {
+                return Some(rest);
+            }
+        }
+    }
+    None
+}
+
+/// Resolve a Korean/English app alias (`디스코드`/`디코`/`discord` → `discord`, `크롬` → `chrome` …).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn resolve_app_alias(raw: &str) -> Option<&'static str> {
+    let key = app_key(raw);
+    if key.is_empty() {
+        return None;
+    }
+    if let Some((_, canonical, _)) = APP_ALIASES.iter().find(|(k, _, _)| *k == key) {
+        return Some(*canonical);
+    }
+    if let Some(rest) = strip_korean_particle(&key) {
+        if let Some((_, canonical, _)) = APP_ALIASES.iter().find(|(k, _, _)| *k == rest) {
+            return Some(*canonical);
+        }
+    }
+    None
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn alias_shortcut_hints(canonical: &str) -> Vec<&'static str> {
+    APP_ALIASES
+        .iter()
+        .filter(|(_, c, _)| *c == canonical)
+        .map(|(_, _, hint)| *hint)
+        .collect()
+}
+
+/// Candidate shortcut display names for a launch request (raw text, canonical name, alias hints).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn shortcut_queries(raw: &str, canonical: Option<&str>) -> Vec<String> {
+    let mut q = vec![raw.trim().to_string()];
+    if let Some(c) = canonical {
+        q.push(c.to_string());
+        for h in alias_shortcut_hints(c) {
+            q.push(h.to_string());
+        }
+    }
+    q.sort();
+    q.dedup();
+    q
+}
+
+/// Normalize an app / shortcut name for fuzzy comparison (lowercase letters+digits only).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn shortcut_key(raw: &str) -> String {
+    let base = raw.trim();
+    let base = base
+        .strip_suffix(".lnk")
+        .or_else(|| base.strip_suffix(".url"))
+        .or_else(|| base.strip_suffix(".appref-ms"))
+        .unwrap_or(base);
+    base.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect()
+}
+
+/// Pick the best Start Menu shortcut index for [queries] among [names].
+/// Exact > prefix > query-contains-name > name-contains-query; ties go to the shortest name.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn pick_shortcut_name(queries: &[String], names: &[String]) -> Option<usize> {
+    let qkeys: Vec<String> = queries
+        .iter()
+        .map(|q| shortcut_key(q))
+        .filter(|k| k.chars().count() >= 2)
+        .collect();
+    if qkeys.is_empty() {
+        return None;
+    }
+    let mut best: Option<(u8, usize, usize)> = None;
+    for (i, name) in names.iter().enumerate() {
+        let nkey = shortcut_key(name);
+        if nkey.is_empty() {
+            continue;
+        }
+        let nlen = nkey.chars().count();
+        for q in &qkeys {
+            let rank = if nkey == *q {
+                Some(0u8)
+            } else if nkey.starts_with(q.as_str()) {
+                Some(1)
+            } else if nlen >= 2 && q.contains(nkey.as_str()) {
+                Some(2)
+            } else if nkey.contains(q.as_str()) {
+                Some(3)
+            } else {
+                None
+            };
+            if let Some(r) = rank {
+                let cand = (r, name.chars().count(), i);
+                if best.map_or(true, |b| (cand.0, cand.1) < (b.0, b.1)) {
+                    best = Some(cand);
+                }
+            }
+        }
+    }
+    best.map(|(_, _, i)| i)
+}
+
+/// True for protocol URIs (`ms-settings:`, `discord://`, `spotify:`) — never drive paths like `C:\`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn is_protocol_uri(s: &str) -> bool {
+    let t = s.trim();
+    if t.len() < 3 || t.len() > 256 {
+        return false;
+    }
+    if t.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '\\')) {
+        return false;
+    }
+    let Some((scheme, rest)) = t.split_once(':') else {
+        return false;
+    };
+    if scheme.len() < 2 {
+        return false;
+    }
+    if !scheme.chars().next().map_or(false, |c| c.is_ascii_alphabetic()) {
+        return false;
+    }
+    if !scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) {
+        return false;
+    }
+    !rest.starts_with('\\')
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn push_env_path(out: &mut Vec<PathBuf>, env: &dyn Fn(&str) -> Option<String>, var: &str, parts: &[&str]) {
+    if let Some(base) = env(var) {
+        if !base.is_empty() {
+            let mut p = PathBuf::from(base);
+            for part in parts {
+                p.push(part);
+            }
+            out.push(p);
+        }
+    }
+}
+
+/// Known Windows install locations for a canonical app target.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn known_install_paths(canonical: &str, env: &dyn Fn(&str) -> Option<String>) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    match canonical.to_ascii_lowercase().as_str() {
+        "chrome" => {
+            push_env_path(&mut out, env, "PROGRAMFILES", &["Google", "Chrome", "Application", "chrome.exe"]);
+            push_env_path(&mut out, env, "PROGRAMFILES(X86)", &["Google", "Chrome", "Application", "chrome.exe"]);
+            push_env_path(&mut out, env, "LOCALAPPDATA", &["Google", "Chrome", "Application", "chrome.exe"]);
+        }
+        "msedge" => {
+            push_env_path(&mut out, env, "PROGRAMFILES(X86)", &["Microsoft", "Edge", "Application", "msedge.exe"]);
+            push_env_path(&mut out, env, "PROGRAMFILES", &["Microsoft", "Edge", "Application", "msedge.exe"]);
+            push_env_path(&mut out, env, "LOCALAPPDATA", &["Microsoft", "Edge", "Application", "msedge.exe"]);
+        }
+        "kakaotalk" => {
+            push_env_path(&mut out, env, "PROGRAMFILES(X86)", &["Kakao", "KakaoTalk", "KakaoTalk.exe"]);
+            push_env_path(&mut out, env, "PROGRAMFILES", &["Kakao", "KakaoTalk", "KakaoTalk.exe"]);
+            push_env_path(&mut out, env, "LOCALAPPDATA", &["Kakao", "KakaoTalk", "KakaoTalk.exe"]);
+        }
+        "discord" => {
+            push_env_path(&mut out, env, "LOCALAPPDATA", &["Discord", "Update.exe"]);
+            push_env_path(&mut out, env, "LOCALAPPDATA", &["Discord", "app-1", "Discord.exe"]);
+        }
+        "steam" => {
+            push_env_path(&mut out, env, "PROGRAMFILES(X86)", &["Steam", "steam.exe"]);
+            push_env_path(&mut out, env, "PROGRAMFILES", &["Steam", "steam.exe"]);
+        }
+        "spotify" => {
+            push_env_path(&mut out, env, "APPDATA", &["Spotify", "Spotify.exe"]);
+            push_env_path(&mut out, env, "LOCALAPPDATA", &["Microsoft", "WindowsApps", "Spotify.exe"]);
+        }
+        "notion" => {
+            push_env_path(&mut out, env, "LOCALAPPDATA", &["Programs", "Notion", "Notion.exe"]);
+            push_env_path(&mut out, env, "LOCALAPPDATA", &["Notion", "Notion.exe"]);
+        }
+        "slack" => {
+            push_env_path(&mut out, env, "LOCALAPPDATA", &["slack", "slack.exe"]);
+            push_env_path(&mut out, env, "LOCALAPPDATA", &["Programs", "Slack", "slack.exe"]);
+        }
+        "obsidian" => {
+            push_env_path(&mut out, env, "LOCALAPPDATA", &["Obsidian", "Obsidian.exe"]);
+            push_env_path(&mut out, env, "LOCALAPPDATA", &["Programs", "Obsidian", "Obsidian.exe"]);
+        }
+        "telegram" => {
+            push_env_path(&mut out, env, "APPDATA", &["Telegram Desktop", "Telegram.exe"]);
+        }
+        "code" => {
+            push_env_path(&mut out, env, "LOCALAPPDATA", &["Programs", "Microsoft VS Code", "Code.exe"]);
+            push_env_path(&mut out, env, "PROGRAMFILES", &["Microsoft VS Code", "Code.exe"]);
+        }
+        "wt" => {
+            push_env_path(&mut out, env, "LOCALAPPDATA", &["Microsoft", "WindowsApps", "wt.exe"]);
+        }
+        "notepad" | "calc" | "mspaint" | "taskmgr" | "explorer" | "powershell" | "cmd" => {
+            let exe = format!("{}.exe", canonical.to_ascii_lowercase());
+            push_env_path(&mut out, env, "SystemRoot", &["System32", &exe]);
+            push_env_path(&mut out, env, "WINDIR", &["System32", &exe]);
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Bare executable names searched on PATH for a canonical target.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn path_executables(canonical: &str) -> Vec<String> {
+    let lower = canonical.to_ascii_lowercase();
+    match lower.as_str() {
+        "notepad" | "calc" | "mspaint" | "taskmgr" | "explorer" | "powershell" | "cmd" | "wt" | "chrome"
+        | "msedge" => vec![format!("{lower}.exe")],
+        "code" => vec!["code.cmd".to_string(), "code.exe".to_string()],
+        "discord" => vec![],
+        "kakaotalk" => vec!["KakaoTalk.exe".to_string()],
+        "steam" => vec!["steam.exe".to_string()],
+        "spotify" => vec!["Spotify.exe".to_string()],
+        "notion" => vec!["Notion.exe".to_string()],
+        "slack" => vec!["slack.exe".to_string()],
+        "obsidian" => vec!["Obsidian.exe".to_string()],
+        "telegram" => vec!["Telegram.exe".to_string()],
+        _ => {
+            if lower.ends_with(".exe") {
+                vec![lower]
+            } else {
+                vec![format!("{lower}.exe")]
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+mod win_launch {
+    use super::*;
+
+    fn spawn_detached(mut cmd: std::process::Command, kind: &str, target: &str) -> Result<Value, CmdError> {
+        platform::hide_console(&mut cmd);
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let child = cmd
+            .spawn()
+            .map_err(|e| CmdError::new("launch_failed", format!("앱을 실행하지 못했습니다 ({target}): {e}")))?;
+        let pid = child.id();
+        drop(child);
+        Ok(json!({ "target": target, "pid": pid, "kind": kind }))
+    }
+
+    fn safe_arg(a: &str) -> bool {
+        !a.contains('"') && !a.chars().any(|c| c.is_control())
+    }
+
+    /// Explorer-style open (`cmd /D /C start "" "<path|uri>"`) for .lnk/.url/folders/URI protocols.
+    fn open_via_shell(path: &str, extra_args: &[String], kind: &str) -> Result<Value, CmdError> {
+        if path.is_empty() || path.contains('"') || path.chars().any(|c| c.is_control()) {
+            return Err(CmdError::invalid("실행 대상에 허용되지 않는 문자가 있습니다."));
+        }
+        let mut cmd = std::process::Command::new("cmd.exe");
+        cmd.args(["/D", "/C", "start", "", path]);
+        for a in extra_args.iter().filter(|a| safe_arg(a)) {
+            cmd.arg(a);
+        }
+        spawn_detached(cmd, kind, path)
+    }
+
+    fn spawn_exe(path: &Path, extra_args: &[String]) -> Result<Value, CmdError> {
+        let mut cmd = std::process::Command::new(path);
+        cmd.args(extra_args);
+        spawn_detached(cmd, "spawn", &path.to_string_lossy())
+    }
+
+    fn collect_shortcuts_in(dir: &Path, depth: usize, out: &mut Vec<(String, PathBuf)>) {
+        if depth == 0 || out.len() >= 4000 {
+            return;
+        }
+        let Ok(rd) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                collect_shortcuts_in(&p, depth - 1, out);
+            } else if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
+                let ext = ext.to_ascii_lowercase();
+                if matches!(ext.as_str(), "lnk" | "url" | "appref-ms") {
+                    if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                        out.push((stem.to_string(), p));
+                    }
+                }
+            }
+        }
+    }
+
+    fn start_menu_shortcuts() -> Vec<(String, PathBuf)> {
+        let mut roots = Vec::new();
+        for var in ["APPDATA", "PROGRAMDATA"] {
+            if let Ok(base) = std::env::var(var) {
+                if !base.is_empty() {
+                    roots.push(
+                        PathBuf::from(base)
+                            .join("Microsoft")
+                            .join("Windows")
+                            .join("Start Menu")
+                            .join("Programs"),
+                    );
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for root in &roots {
+            collect_shortcuts_in(root, 4, &mut out);
+        }
+        out
+    }
+
+    pub fn launch(target_raw: &str, extra_args: &[String]) -> Result<Value, CmdError> {
+        let mut tried: Vec<String> = Vec::new();
+
+        // 1) Explicit existing path (exe / shortcut / folder / document)
+        let expanded = expand_path(target_raw).unwrap_or_else(|_| PathBuf::from(target_raw));
+        if expanded.exists() && (target_raw.contains(['/', '\\']) || target_raw.contains('.') || expanded.is_dir()) {
+            let path = expanded.to_string_lossy().to_string();
+            if path.to_ascii_lowercase().ends_with(".exe") {
+                return spawn_exe(&expanded, extra_args);
+            }
+            return open_via_shell(&path, extra_args, "shell-start");
+        }
+        if target_raw.contains(['/', '\\']) || target_raw.starts_with("~/") {
+            return Err(CmdError::new(
+                "not_found",
+                format!("실행할 경로를 찾지 못했습니다: {target_raw}"),
+            ));
+        }
+
+        let env = |k: &str| std::env::var(k).ok();
+        let canonical = resolve_app_alias(target_raw);
+        let name = canonical.unwrap_or(target_raw);
+
+        // 2) Protocol URI alias (ms-settings:, discord://, …)
+        if is_protocol_uri(name) {
+            return open_via_shell(name, extra_args, "uri");
+        }
+
+        let install_paths = known_install_paths(name, &env);
+        if name.eq_ignore_ascii_case("discord") {
+            // 3) Discord: per-user installs launch through `Update.exe --processStart Discord.exe`
+            for p in &install_paths {
+                if p.is_file() {
+                    if p.file_name().map(|n| n.eq_ignore_ascii_case("Update.exe")).unwrap_or(false) {
+                        let mut cmd = std::process::Command::new(p);
+                        cmd.args(["--processStart", "Discord.exe"]);
+                        return spawn_detached(cmd, "discord-updater", &p.to_string_lossy());
+                    }
+                    return spawn_or_shell(p, extra_args);
+                }
+            }
+            tried.push("%LOCALAPPDATA%\\Discord\\Update.exe".to_string());
+        } else {
+            // 4) Known install locations
+            for p in &install_paths {
+                if p.is_file() {
+                    return spawn_or_shell(p, extra_args);
+                }
+            }
+            if !install_paths.is_empty() {
+                tried.push(format!("알려진 설치 경로 {}곳", install_paths.len()));
+            }
+        }
+
+        // 5) PATH lookup (notepad.exe, code.cmd, powershell.exe …)
+        let exes = path_executables(name);
+        if let Some(path_var) = std::env::var_os("PATH") {
+            let dirs: Vec<PathBuf> = std::env::split_paths(&path_var).collect();
+            for exe in &exes {
+                for dir in &dirs {
+                    let cand = dir.join(exe);
+                    if cand.is_file() {
+                        return spawn_or_shell(&cand, extra_args);
+                    }
+                }
+            }
+        }
+        if !exes.is_empty() {
+            tried.push(format!("PATH ({})", exes.join(", ")));
+        }
+
+        // 6) Start Menu shortcut partial match (case-insensitive)
+        let shortcuts = start_menu_shortcuts();
+        let names: Vec<String> = shortcuts.iter().map(|(n, _)| n.clone()).collect();
+        let queries = shortcut_queries(target_raw, canonical);
+        if let Some(idx) = pick_shortcut_name(&queries, &names) {
+            let path = shortcuts[idx].1.to_string_lossy().to_string();
+            return open_via_shell(&path, extra_args, "shortcut");
+        }
+        tried.push(format!("시작 메뉴 바로가기 {}개 검색", names.len()));
+
+        // 7) Discord protocol URI as a last resort
+        if name.eq_ignore_ascii_case("discord") {
+            tried.push("discord:// 프로토콜".to_string());
+            if let Ok(v) = open_via_shell("discord://", extra_args, "uri") {
+                return Ok(v);
+            }
+        }
+
+        Err(CmdError::new(
+            "not_found",
+            format!(
+                "앱을 찾지 못했습니다: '{target_raw}' — 시도: {}. 전체 경로(.exe)나 시작 메뉴에 있는 이름으로 다시 요청해 주세요.",
+                if tried.is_empty() {
+                    "별칭·설치 경로 없음".to_string()
+                } else {
+                    tried.join(" / ")
+                }
+            ),
+        ))
+    }
+
+    fn spawn_or_shell(path: &Path, extra_args: &[String]) -> Result<Value, CmdError> {
+        if path.to_string_lossy().to_ascii_lowercase().ends_with(".exe") {
+            spawn_exe(path, extra_args)
+        } else {
+            open_via_shell(&path.to_string_lossy(), extra_args, "shell-start")
+        }
+    }
+}
+
 pub fn app_launch(args: &Value) -> Result<Value, CmdError> {
     let target_raw = args
         .get("target")
@@ -437,49 +1022,19 @@ pub fn app_launch(args: &Value) -> Result<Value, CmdError> {
         url_open(&json!({ "url": target_raw }))?;
         return Ok(a);
     }
-    let expanded = expand_path(target_raw).unwrap_or_else(|_| PathBuf::from(target_raw));
-    let target = if expanded.exists() || target_raw.contains(['/', '\\']) {
-        expanded.to_string_lossy().to_string()
-    } else {
-        target_raw.to_string()
-    };
-    let is_document_or_shortcut = target_raw
-        .to_ascii_lowercase()
-        .ends_with(".lnk")
-        || Path::new(&target).is_dir()
-        || !Path::new(&target).to_string_lossy().to_ascii_lowercase().ends_with(".exe");
 
     #[cfg(windows)]
     {
-        if is_document_or_shortcut && Path::new(&target).exists() {
-            // Explorer "start" handles .lnk, folders and document associations.
-            let mut cmd = std::process::Command::new("cmd.exe");
-            cmd.args(["/D", "/C", "start", "", &target]);
-            cmd.args(&extra_args);
-            platform::hide_console(&mut cmd);
-            cmd.stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null());
-            cmd.spawn()
-                .map_err(|e| CmdError::new("launch_failed", format!("앱을 실행하지 못했습니다: {e}")))?;
-            return Ok(json!({ "target": target, "kind": "shell-start" }));
-        }
-        let mut cmd = std::process::Command::new(&target);
-        cmd.args(&extra_args)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        let child = cmd
-            .spawn()
-            .map_err(|e| CmdError::new("launch_failed", format!("앱을 실행하지 못했습니다: {e}")))?;
-        let pid = child.id();
-        // Do not wait for GUI apps; just release the handle.
-        drop(child);
-        Ok(json!({ "target": target, "pid": pid, "kind": "spawn" }))
+        win_launch::launch(target_raw, &extra_args)
     }
     #[cfg(not(windows))]
     {
-        let _ = is_document_or_shortcut;
+        let expanded = expand_path(target_raw).unwrap_or_else(|_| PathBuf::from(target_raw));
+        let target = if expanded.exists() || target_raw.contains(['/', '\\']) {
+            expanded.to_string_lossy().to_string()
+        } else {
+            target_raw.to_string()
+        };
         let child = std::process::Command::new(&target)
             .args(&extra_args)
             .stdin(std::process::Stdio::null())
@@ -627,5 +1182,123 @@ mod tests {
         assert_eq!(validate_url("https://example.com/a b").unwrap_err().code, "invalid_value");
         assert_eq!(validate_url("javascript:alert(1)").unwrap_err().code, "invalid_value");
         assert_eq!(validate_url(" https://example.com ").unwrap(), "https://example.com");
+    }
+
+    // ------------------------------------------------------------ v7.1.0 special folders
+
+    #[test]
+    fn special_folders_resolve_under_user_profile() {
+        let profile = temp_dir("profile");
+        let exists = |p: &Path| p.exists();
+        // Desktop does not exist yet → default <profile>/Desktop
+        assert_eq!(
+            resolve_special_folder("바탕화면/hello.txt", &profile, &exists).unwrap(),
+            profile.join("Desktop").join("hello.txt")
+        );
+        assert_eq!(
+            resolve_special_folder("Desktop\\a.txt", &profile, &exists).unwrap(),
+            profile.join("Desktop").join("a.txt")
+        );
+        assert_eq!(resolve_special_folder("바탕화면", &profile, &exists).unwrap(), profile.join("Desktop"));
+        assert_eq!(resolve_special_folder("다운로드", &profile, &exists).unwrap(), profile.join("Downloads"));
+        assert_eq!(
+            resolve_special_folder("문서/notes.md", &profile, &exists).unwrap(),
+            profile.join("Documents").join("notes.md")
+        );
+        assert_eq!(
+            resolve_special_folder("사진/pic.png", &profile, &exists).unwrap(),
+            profile.join("Pictures").join("pic.png")
+        );
+        assert_eq!(resolve_special_folder("음악", &profile, &exists).unwrap(), profile.join("Music"));
+        assert_eq!(
+            resolve_special_folder("동영상/a.mp4", &profile, &exists).unwrap(),
+            profile.join("Videos").join("a.mp4")
+        );
+        assert_eq!(
+            resolve_special_folder("~/test.txt", &profile, &exists).unwrap(),
+            profile.join("test.txt")
+        );
+        assert_eq!(resolve_special_folder("홈", &profile, &exists).unwrap(), profile);
+
+        // OneDrive-redirected Desktop exists → prefer it
+        fs::create_dir_all(profile.join("OneDrive").join("Desktop")).unwrap();
+        assert_eq!(
+            resolve_special_folder("바탕화면/hello.txt", &profile, &exists).unwrap(),
+            profile.join("OneDrive").join("Desktop").join("hello.txt")
+        );
+
+        // Ordinary relative / absolute paths are left alone
+        assert!(resolve_special_folder("notes", &profile, &exists).is_none());
+        assert!(resolve_special_folder("/tmp/x.txt", &profile, &exists).is_none());
+        assert!(resolve_special_folder("C:\\Windows", &profile, &exists).is_none());
+
+        // End-to-end: fs.write("바탕화면/hello.txt") now lands under <profile>/Desktop (not CWD)
+        if home_dir().is_some() {
+            let resolved = expand_path("바탕화면/hello.txt").unwrap();
+            let home = std::path::absolute(home_dir().unwrap()).unwrap();
+            assert!(resolved.starts_with(&home), "{} not under {}", resolved.display(), home.display());
+            assert!(resolved.ends_with(Path::new("Desktop").join("hello.txt")) || resolved.to_string_lossy().contains("OneDrive"));
+        }
+        let _ = fs::remove_dir_all(&profile);
+    }
+
+    // ------------------------------------------------------------ v7.1.0 app.launch aliases
+
+    #[test]
+    fn resolves_korean_and_english_app_aliases() {
+        assert_eq!(resolve_app_alias("디스코드"), Some("discord"));
+        assert_eq!(resolve_app_alias("디코"), Some("discord"));
+        assert_eq!(resolve_app_alias("  Discord  "), Some("discord"));
+        assert_eq!(resolve_app_alias("디스코드를"), Some("discord"));
+        assert_eq!(resolve_app_alias("크롬"), Some("chrome"));
+        assert_eq!(resolve_app_alias("카톡"), Some("kakaotalk"));
+        assert_eq!(resolve_app_alias("메모장"), Some("notepad"));
+        assert_eq!(resolve_app_alias("VS Code"), Some("code"));
+        assert_eq!(resolve_app_alias("windows settings"), Some("ms-settings:"));
+        assert_eq!(resolve_app_alias("작업 관리자"), Some("taskmgr"));
+        assert_eq!(resolve_app_alias("스포티파이"), Some("spotify"));
+        assert_eq!(resolve_app_alias("포토샵"), None);
+        assert_eq!(resolve_app_alias("discord.exe"), Some("discord"));
+    }
+
+    #[test]
+    fn picks_best_start_menu_shortcut() {
+        let names: Vec<String> = ["Discord", "Discord PTB", "Google Chrome", "KakaoTalk", "메모장", "Visual Studio Code"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(pick_shortcut_name(&["discord".into()], &names), Some(0));
+        assert_eq!(pick_shortcut_name(&["chrome".into()], &names), Some(2));
+        assert_eq!(pick_shortcut_name(&["카카오톡".into(), "kakaotalk".into()], &names), Some(3));
+        assert_eq!(pick_shortcut_name(&["메모".into()], &names), Some(4));
+        let q = shortcut_queries("vscode", Some("code"));
+        assert_eq!(pick_shortcut_name(&q, &names), Some(5));
+        assert_eq!(pick_shortcut_name(&["포토샵".into()], &names), None);
+        // A 1-char query never matches
+        assert_eq!(pick_shortcut_name(&["d".into()], &names), None);
+    }
+
+    #[test]
+    fn known_app_paths_and_protocol_uris() {
+        let env = |k: &str| match k {
+            "LOCALAPPDATA" => Some("C:\\Users\\u\\AppData\\Local".to_string()),
+            "PROGRAMFILES" => Some("C:\\PF".to_string()),
+            "SystemRoot" => Some("C:\\Windows".to_string()),
+            _ => None,
+        };
+        let discord = known_install_paths("discord", &env);
+        assert!(discord[0].ends_with(Path::new("Discord").join("Update.exe")));
+        let chrome = known_install_paths("chrome", &env);
+        assert!(chrome.iter().any(|p| p.ends_with("chrome.exe")));
+        let notepad = known_install_paths("notepad", &env);
+        assert!(notepad.iter().any(|p| p.ends_with(Path::new("System32").join("notepad.exe"))));
+
+        assert!(is_protocol_uri("ms-settings:"));
+        assert!(is_protocol_uri("discord://"));
+        assert!(is_protocol_uri("spotify:"));
+        assert!(!is_protocol_uri("C:\\Windows"));
+        assert!(!is_protocol_uri("notepad.exe"));
+        assert!(!is_protocol_uri("a b:c"));
+        assert!(!is_protocol_uri("1abc:foo"));
     }
 }

@@ -351,7 +351,7 @@ class AgentPlannerTest {
             compact = true,
         )
         assertTrue(compact.length < prompt.length)
-        assertTrue(compact.length < 1800)
+        assertTrue("compact prompt too long: ${compact.length}", compact.length < 1800)
 
         // History is capped to the last 3 entries × 600 chars even without compact mode.
         val history = (1..5).map { StepExchange("fs.list", "x".repeat(2000)) }
@@ -466,5 +466,66 @@ class AgentPlannerTest {
         val prompt = AiPlanner.buildNotificationSummaryPrompt("- 카톡 김철수: 내일 봐요\n- 디코: 배포 완료")
         assertTrue(prompt.length < 400)
         assertTrue(prompt.contains("카톡 김철수"))
+    }
+
+    // ------------------------------------------------------------ v7.1.0 key whitespace + fs.mkdir
+
+    @Test
+    fun nanoKeyWhitespaceIsTrimmedAndFsMkdirParses() {
+        // Exact Gemini Nano output from the live screenshot: `" args"` / `" path"`
+        val raw = """
+            {
+              "action": {
+                "cmd": "fs.mkdir",
+                " args": {
+                  " path": "바탕화면"
+                }
+              }
+            }
+        """.trimIndent()
+        val step = AiPlanner.parseStepResponse(raw)
+        assertNull(step.error)
+        assertFalse(step.final)
+        val action = step.action!!
+        assertEquals("fs.mkdir", action.cmd)
+        assertEquals("바탕화면", action.args.getString("path"))
+
+        // Leading/trailing spaces on action / cmd / path keys
+        val spaced = AiPlanner.parseStepResponse(
+            """{ " action " : { " cmd " : " fs.write ", " path " : " 바탕화면/hello.txt ", " content " : " 안녕하세요 ", " create_dirs " : true } }"""
+        )
+        assertNull(spaced.error)
+        assertEquals("fs.write", spaced.action!!.cmd)
+        assertEquals("바탕화면/hello.txt", spaced.action!!.args.getString("path"))
+        // String values keep their exact whitespace
+        assertEquals(" 안녕하세요 ", spaced.action!!.args.getString("content"))
+        assertTrue(spaced.action!!.args.getBoolean("create_dirs"))
+
+        // Same for the legacy single-shot shape and direct toAction()
+        val plan = AiPlanner.parseResponse("""{"reply":"","actions":[{" cmd ":"fs.mkdir"," path ":"다운로드"}]}""")
+        assertEquals("fs.mkdir", plan.actions[0].cmd)
+        assertEquals("다운로드", plan.actions[0].args.getString("path"))
+        val direct = AiPlanner.toAction(JSONObject("""{"cmd":"fs.mkdir"," path":"문서"}"""))!!
+        assertEquals("fs.mkdir", direct.cmd)
+        assertEquals("문서", direct.args.getString("path"))
+    }
+
+    @Test
+    fun compactPromptHasAppLaunchRuleAndStaysUnderBudget() {
+        val prompt = AiPlanner.buildStepPrompt(
+            userRequest = "디스코드 열어줘",
+            history = emptyList(),
+            telemetry = telemetry(),
+            scheduled = emptyList(),
+            nowMillis = 1_799_990_000_000,
+            autonomy = AutonomyMode.SAFE,
+            conversationContext = "",
+            compact = true,
+        )
+        assertTrue(prompt.length < 2500)
+        assertTrue(prompt.contains("app.launch"))
+        assertTrue(prompt.contains("fs.* 금지"))
+        assertTrue(prompt.contains("url.open"))
+        assertTrue(prompt.contains("바탕화면"))
     }
 }

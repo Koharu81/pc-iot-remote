@@ -352,8 +352,8 @@ object AiPlanner {
         compact: Boolean = false,
     ): String {
         val autonomyRule = if (compact) {
-            if (autonomy == AutonomyMode.DEVELOPER) "모드: 개발자 자동 (쓰기·셸·실행 자동, 전원·삭제·종료만 확인)"
-            else "모드: 안전 (읽기·볼륨·미디어·알림 자동, 전원·쓰기·셸·삭제는 확인)"
+            if (autonomy == AutonomyMode.DEVELOPER) "모드: 개발자 자동 (전원·삭제·종료만 확인)"
+            else "모드: 안전 (전원·쓰기·셸·실행·삭제는 확인)"
         } else {
             when (autonomy) {
                 AutonomyMode.SAFE -> "자율성 모드: ${autonomy.label}. 일반 대화·질문·상태 설명은 도구 없이 최종 답변. 읽기·조회·볼륨·미디어·알림은 자동, 파일 쓰기·셸·실행·삭제·전원은 확인 후 실행."
@@ -375,13 +375,25 @@ object AiPlanner {
         val examples = if (compact) "" else "\n$COMPACT_EXAMPLES\n"
         val scheduledText = compactScheduled(scheduled, nowMillis, ultra = compact)
         val request = if (compact) userRequest.take(600) else userRequest
+        // v7.1.0: app launch must use app.launch (never fs.*), websites url.open.
+        // Compact keeps a terser line so the whole prompt stays under 1.8 KB.
+        val chatRule = if (compact) {
+            "일반 대화·질문·설명·코딩은 도구 없이 최종 답변. 도구는 한 단계에 하나."
+        } else {
+            "일반 대화·질문·요약·설명·코딩은 도구 없이 최종 답변으로 답한다. 도구는 한 단계에 하나, 결과는 [도구 실행 기록]으로 다시 온다."
+        }
+        val appRule = if (compact) {
+            "앱 실행은 fs.* 금지, app.launch. 웹은 url.open. 바탕화면/다운로드/문서/사진/홈 자동 변환."
+        } else {
+            "앱 실행('열어줘/켜줘/실행')은 fs.* 금지, 반드시 app.launch 사용. 웹사이트는 url.open 사용.\n경로의 바탕화면/다운로드/문서/사진/홈은 실제 사용자 폴더로 자동 변환된다."
+        }
         return """
             너는 Windows PC 리모컨 AI다. 한국어로 답한다. 출력은 JSON 객체 하나만.
             - 도구 호출: {"thought":"짧은 이유","action":{"cmd":"이름",...인자}}
             - 최종 답변: {"final":true,"reply":"사용자에게 보여줄 한국어 답변"}
-            일반 대화·질문·요약·설명·코딩은 도구 없이 최종 답변으로 답한다. 도구는 한 단계에 하나, 결과는 [도구 실행 기록]으로 다시 온다.
+            $chatRule
             $autonomyRule
-
+            $appRule
             도구(이름{인자}):
             $tools
             $examples
@@ -533,8 +545,9 @@ object AiPlanner {
         if (name.isEmpty()) return action
         val argsVal = action.opt("arguments") ?: action.opt("args") ?: action.opt("parameters") ?: action.opt("params")
         val argsObj: JSONObject? = when (argsVal) {
-            is JSONObject -> argsVal
-            is String -> runCatching { JSONObject(argsVal) }.getOrNull() ?: runCatching { JSONObject(repairJson(argsVal, false)) }.getOrNull()
+            is JSONObject -> trimJsonKeys(argsVal) as JSONObject
+            is String -> (runCatching { JSONObject(argsVal) }.getOrNull() ?: runCatching { JSONObject(repairJson(argsVal, false)) }.getOrNull())
+                ?.let { trimJsonKeys(it) as JSONObject }
             else -> null
         }
         if (argsObj == null) {
@@ -560,10 +573,35 @@ object AiPlanner {
 
     /** Validate one model-proposed action against the server's command schema. */
     fun toAction(item: JSONObject): PlannedAction? {
-        val cmd = normalizeCmd(optText(item, "cmd", "name", "tool", "command"))
+        val clean = trimJsonKeys(item) as JSONObject
+        val cmd = normalizeCmd(optText(clean, "cmd", "name", "tool", "command"))
         if (cmd.isEmpty()) return null
-        val action = buildAction(cmd, item) ?: return null
+        val action = buildAction(cmd, clean) ?: return null
         return action.copy(needsConfirm = requiresConfirmation(action, AutonomyMode.SAFE))
+    }
+
+    /**
+     * v7.1.0: recursively trim leading/trailing whitespace from JSON object keys.
+     * Gemini Nano often emits `" args": {" path": "바탕화면"}` (space after the quote),
+     * which used to drop the args object and fail with "사용할 수 없거나 인자가 잘못된 도구입니다".
+     * String values are left untouched (content/text keep their exact whitespace).
+     */
+    internal fun trimJsonKeys(value: Any?): Any? = when (value) {
+        is JSONObject -> {
+            val out = JSONObject()
+            val keys = value.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                out.put(k.trim(), trimJsonKeys(value.opt(k)))
+            }
+            out
+        }
+        is JSONArray -> {
+            val arr = JSONArray()
+            for (i in 0 until value.length()) arr.put(trimJsonKeys(value.opt(i)))
+            arr
+        }
+        else -> value
     }
 
     private val ACTION_WRAPPER_KEYS = setOf(
@@ -1076,11 +1114,11 @@ object AiPlanner {
         }
         for (c in candidates) {
             if (c.isBlank()) continue
-            runCatching { JSONObject(c) }.getOrNull()?.let { return it }
+            runCatching { JSONObject(c) }.getOrNull()?.let { return trimJsonKeys(it) as JSONObject }
         }
         for (c in candidates) {
             val repaired = repairJson(c, singleQuotes = true)
-            runCatching { JSONObject(repaired) }.getOrNull()?.let { return it }
+            runCatching { JSONObject(repaired) }.getOrNull()?.let { return trimJsonKeys(it) as JSONObject }
         }
         return null
     }
