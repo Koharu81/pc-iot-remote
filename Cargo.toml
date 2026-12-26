@@ -1,6 +1,6 @@
 [package]
 name = "pc-iot-remote"
-version = "3.1.0"
+version = "3.2.0"
 edition = "2021"
 rust-version = "1.85"
 description = "PC↔폰 로컬 WebSocket IoT 리모컨 v3 — 텔레메트리, 볼륨, 미디어, 전원(지연/예약), 클립보드, 원격 화면(멀티모니터 좌표 보정)·마우스·키보드, 셸/파일/프로세스 제어, QR 페어링, 자동 업데이트 (단일 바이너리)"

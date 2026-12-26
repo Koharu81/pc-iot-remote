@@ -1,4 +1,4 @@
-# PC IoT Remote v3.1.0 — R8 code minification + resource shrinking for release builds.
+# PC IoT Remote v3.2.0 — R8 code minification + resource shrinking for release builds.
 #
 # Verification of SDK consumer rules (shipped inside the AAR/jar and applied by R8
 # automatically on top of this file):
@@ -22,9 +22,14 @@
 -keep class com.google.mlkit.genai.** { *; }
 -dontwarn com.google.mlkit.genai.**
 
-# --- ML Kit Barcode Scanning (bundled model) ---
+# --- ML Kit Barcode Scanning (bundled model: camera stream + gallery photo QR) ---
 -keep class com.google.mlkit.vision.barcode.** { *; }
 -keep class com.google.mlkit.vision.common.** { *; }
+# v3.2.0 photo QR: InputImage.fromFilePath(context, uri) + BarcodeScanning.getClient(options).process(image)
+-keep class com.google.mlkit.vision.common.InputImage { *; }
+-keep class com.google.mlkit.vision.barcode.BarcodeScanning { *; }
+-keep class com.google.mlkit.vision.barcode.BarcodeScannerOptions { *; }
+-keep class com.google.mlkit.vision.barcode.BarcodeScannerOptions$Builder { *; }
 -keep class com.google.mlkit.common.** { *; }
 -keep class com.google.android.gms.internal.mlkit_vision_barcode.** { *; }
 -keep class com.google.android.gms.internal.mlkit_vision_common.** { *; }
@@ -78,6 +83,7 @@
 -keep class live.koharu.pcremote.ai.** { *; }
 -keep class live.koharu.pcremote.notif.** { *; }
 -keep class live.koharu.pcremote.update.** { *; }
+-keep class live.koharu.pcremote.qr.** { *; }
 -keep class live.koharu.pcremote.PcRemoteViewModel { *; }
 -keep class live.koharu.pcremote.UiState { *; }
 -keep class live.koharu.pcremote.ScreenUi { *; }

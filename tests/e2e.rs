@@ -769,3 +769,102 @@ async fn idle_cpu_stays_near_zero_without_clients() {
         "idle server used {cpu_seconds:.3}s CPU over 2.5s wall ({t0}→{t1} ticks) — collector/screen loops should be parked"
     );
 }
+
+/// Connect with an extra HTTP header (used to simulate a cloudflared tunnel proxy:
+/// the socket peer is 127.0.0.1 plus `CF-Connecting-IP`).
+async fn connect_with_header(server: &Server, name: &'static str, value: &str) -> Ws {
+    let req = tokio_tungstenite::tungstenite::http::Request::builder()
+        .uri(server.ws_url())
+        .header("Host", format!("127.0.0.1:{}", server.port))
+        .header("Connection", "Upgrade")
+        .header("Upgrade", "websocket")
+        .header("Sec-WebSocket-Version", "13")
+        .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .header(name, value)
+        .body(())
+        .unwrap();
+    tokio_tungstenite::connect_async(req)
+        .await
+        .expect("ws connect")
+        .0
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tunnel_public_url_prints_external_url_and_qr() {
+    let exe = env!("CARGO_BIN_EXE_pc-iot-remote");
+    // Isolate config.json so the test does not persist public_url to the real config.
+    let cfg_dir = std::env::temp_dir().join(format!("pc-remote-e2e-cfg-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&cfg_dir);
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    let mut child = Command::new(exe)
+        .args([
+            "--host", "127.0.0.1", "--port", "0", "--pin", "482913", "--qr",
+            "--public-url", "https://remote.koharu.live/",
+        ])
+        .env("XDG_CONFIG_HOME", &cfg_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn");
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            let _ = tx.send(line);
+        }
+    });
+    let mut banner = String::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let Ok(line) = rx.recv_timeout(Duration::from_millis(200)) {
+            banner.push_str(&line);
+            banner.push('\n');
+            if line.contains("5회 오답") {
+                break;
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&cfg_dir);
+
+    assert!(
+        banner.contains("외부 접속 주소 (LTE/5G · 인터넷): https://remote.koharu.live"),
+        "external url missing:\n{banner}"
+    );
+    assert!(
+        banner.contains("pcremote://pair?url=https%3A%2F%2Fremote.koharu.live&pin=482913&ver="),
+        "external pairing uri missing:\n{banner}"
+    );
+    assert!(banner.contains("https://remote.koharu.live/?pin=482913"), "pwa external url missing:\n{banner}");
+    assert!(banner.contains("\x1b[40m"), "external ANSI QR missing:\n{banner}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tunnel_proxy_lockout_is_per_client_ip() {
+    let server = Server::start().await;
+    let wrong = if PIN == "000000" { "111111" } else { "000000" };
+
+    // Five wrong PINs from 203.0.113.7, each on a fresh tunnel connection (peer = 127.0.0.1).
+    for _ in 0..5 {
+        let mut ws = connect_with_header(&server, "CF-Connecting-IP", "203.0.113.7").await;
+        recv_type(&mut ws, Some("hello"), RECV_TIMEOUT).await;
+        let r = authenticate(&mut ws, wrong).await;
+        assert_eq!(r["ok"], false, "{r}");
+    }
+
+    // The attacker IP is now locked out — even the correct PIN is refused immediately.
+    let mut locked = connect_with_header(&server, "CF-Connecting-IP", "203.0.113.7").await;
+    recv_type(&mut locked, Some("hello"), RECV_TIMEOUT).await;
+    let r = authenticate(&mut locked, PIN).await;
+    assert_eq!(r["ok"], false, "{r}");
+    assert_eq!(r["code"], "locked_out", "{r}");
+    assert!(r["retry_after_sec"].as_u64().unwrap_or(0) > 0, "{r}");
+
+    // Another tunnel client (different CF-Connecting-IP, same loopback peer) can still sign in.
+    let mut other = connect_with_header(&server, "CF-Connecting-IP", "198.51.100.9").await;
+    recv_type(&mut other, Some("hello"), RECV_TIMEOUT).await;
+    let ok = authenticate(&mut other, PIN).await;
+    assert_eq!(ok["ok"], true, "{ok}");
+}

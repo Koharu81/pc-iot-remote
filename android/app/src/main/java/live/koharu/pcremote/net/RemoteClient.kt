@@ -20,27 +20,41 @@ import java.util.concurrent.TimeUnit
 enum class ConnState { DISCONNECTED, CONNECTING, AUTHENTICATING, CONNECTED, RECONNECTING }
 
 /**
- * Normalize user input ("192.168.0.12:8765", "http://host:8765", full ws URL)
- * into a ws:// URL pointing at `/ws`. Returns null when it cannot be parsed.
+ * Normalize user input into a WebSocket URL pointing at `/ws`:
+ *  - `192.168.0.12:8765` / `192.168.0.12` → `ws://192.168.0.12:8765/ws` (LAN default :8765)
+ *  - `http://host:port` → `ws://host:port/ws`
+ *  - `https://xxx.trycloudflare.com` → `wss://xxx.trycloudflare.com/ws` (TLS, no :8765)
+ *  - `wss://host[:port][/ws]` → `wss://host[:port]/ws`
+ *  - bare domain `remote.koharu.live` → `wss://remote.koharu.live/ws`
+ * Returns null when it cannot be parsed.
  */
 fun normalizeWsUrl(input: String): String? {
     var s = input.trim()
     if (s.isEmpty()) return null
-    s = when {
-        !s.contains("://") -> "ws://$s"
-        s.startsWith("http://") -> "ws://" + s.removePrefix("http://")
-        s.startsWith("https://") -> "wss://" + s.removePrefix("https://")
-        else -> s
+    if (!s.contains("://")) {
+        val sep = s.indexOfFirst { it == '/' || it == '?' || it == '#' }
+        val authority = if (sep >= 0) s.substring(0, sep) else s
+        val tail = if (sep >= 0) s.substring(sep) else ""
+        if (authority.isEmpty()) return null
+        val looksLikeDomain = !isIpLiteral(authority) && authority.contains('.') &&
+            authority.substringAfterLast('.').any { it.isLetter() }
+        s = if (looksLikeDomain) {
+            "https://$s"
+        } else {
+            "ws://" + authority + (if (hasExplicitPort(authority)) "" else ":8765") + tail
+        }
     }
-    val secure = when {
-        s.startsWith("ws://") -> false
-        s.startsWith("wss://") -> true
+    s = when {
+        s.startsWith("http://", ignoreCase = true) -> "ws://" + s.substring(7)
+        s.startsWith("https://", ignoreCase = true) -> "wss://" + s.substring(8)
+        s.startsWith("ws://", ignoreCase = true) || s.startsWith("wss://", ignoreCase = true) -> s
         else -> return null
     }
-    val rest = s.substringAfter("://")
+    val secure = s.startsWith("wss://", ignoreCase = true)
+    val rest = s.substring(s.indexOf("://") + 3)
     val authority = rest.substringBefore("/").substringBefore("?")
     if (authority.isEmpty()) return null
-    val path = rest.drop(authority.length).substringBefore("?").let { p ->
+    val path = rest.substringAfter(authority, "").substringBefore("?").let { p ->
         if (p.isEmpty() || p == "/") "/ws" else p
     }
     val probe = (if (secure) "https://" else "http://") + authority
@@ -48,7 +62,27 @@ fun normalizeWsUrl(input: String): String? {
     val host = parsed.host
     val hostPart = if (host.contains(":")) "[$host]" else host
     val scheme = if (secure) "wss" else "ws"
-    return "$scheme://$hostPart:${parsed.port}$path"
+    val defaultPort = if (secure) 443 else 80
+    val portPart = if (parsed.port == defaultPort) "" else ":${parsed.port}"
+    return "$scheme://$hostPart$portPart$path"
+}
+
+private fun hasExplicitPort(authority: String): Boolean {
+    if (authority.startsWith("[")) return authority.substringAfter(']', "").startsWith(":")
+    return authority.count { it == ':' } == 1
+}
+
+private fun isIpLiteral(authority: String): Boolean {
+    val host = if (authority.startsWith("[")) {
+        authority.substringBefore(']').removePrefix("[")
+    } else {
+        authority.substringBefore(':')
+    }
+    if (host.contains(':')) return true
+    val parts = host.split('.')
+    return parts.size == 4 && parts.all { p ->
+        p.isNotEmpty() && p.length <= 3 && p.all { it.isDigit() } && p.toInt() in 0..255
+    }
 }
 
 /**
@@ -109,7 +143,7 @@ class RemoteClient(private val listener: Listener) {
         if (url == null) {
             main.post {
                 listener.onAuth(
-                    AuthResult(ok = false, code = "bad_url", error = "서버 주소 형식이 올바르지 않습니다. 예: 192.168.0.12:8765")
+                    AuthResult(ok = false, code = "bad_url", error = "서버 주소 형식이 올바르지 않습니다. 예: 192.168.0.12:8765 또는 https://xxx.trycloudflare.com")
                 )
             }
             return

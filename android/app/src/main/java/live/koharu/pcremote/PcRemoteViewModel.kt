@@ -3,6 +3,7 @@ package live.koharu.pcremote
 import android.app.Application
 import android.content.Context
 import android.graphics.BitmapFactory
+import android.net.Uri
 import android.os.SystemClock
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
@@ -40,6 +41,8 @@ import live.koharu.pcremote.notif.NotificationAccess
 import live.koharu.pcremote.notif.NotificationFilter
 import live.koharu.pcremote.notif.NotificationStore
 import live.koharu.pcremote.notif.RemoteNotificationListener
+import live.koharu.pcremote.qr.PhotoQrResult
+import live.koharu.pcremote.qr.decodeQrFromImage
 import live.koharu.pcremote.update.UpdateInfo
 import live.koharu.pcremote.update.UpdateManager
 import kotlinx.coroutines.CancellationException
@@ -419,6 +422,23 @@ class PcRemoteViewModel(app: Application) : AndroidViewModel(app) {
         }
         toast("QR 인식: $address 연결 중…")
         client.connect(address, payload.pin)
+    }
+
+    private var photoQrJob: Job? = null
+
+    /** Decode a pairing QR code from a photo picked with the Android Photo Picker, then auto-connect. */
+    fun onPhotoQrSelected(uri: Uri) {
+        if (photoQrJob?.isActive == true) return
+        photoQrJob = viewModelScope.launch {
+            toast("사진에서 QR 코드를 읽는 중…")
+            val result = decodeQrFromImage(getApplication(), uri)
+            when (result) {
+                is PhotoQrResult.Found -> onQrParsed(result.payload)
+                PhotoQrResult.NoQr -> toast("사진에서 QR 코드를 찾지 못했어요. QR이 선명하게 나온 사진을 선택해 주세요.")
+                is PhotoQrResult.InvalidPayload -> toast("PC Remote 페어링 QR 코드가 아니에요.")
+                is PhotoQrResult.LoadFailed -> toast("사진을 불러오지 못했어요. 다른 사진을 선택해 주세요.")
+            }
+        }
     }
 
     // ------------------------------------------------------------ helpers

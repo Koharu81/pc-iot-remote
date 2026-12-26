@@ -2,13 +2,15 @@
 //! binary screen-frame streaming (only for connections that called
 //! `screen.start`), ping.
 
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
 use axum::extract::ws::{CloseFrame, Message, Utf8Bytes, WebSocket, WebSocketUpgrade};
-use axum::extract::State;
+use axum::extract::{ConnectInfo, FromRequestParts, State};
+use axum::http::{request::Parts, HeaderMap};
 use axum::response::Response;
 use serde_json::{json, Value};
 use tokio::sync::broadcast::error::RecvError;
@@ -33,8 +35,66 @@ const SCREEN_CHANNEL_CAPACITY: usize = 1;
 
 static CONN_SEQ: AtomicU64 = AtomicU64::new(1);
 
-pub async fn ws_handler(ws: WebSocketUpgrade, State(state): State<Arc<AppState>>) -> Response {
-    ws.on_upgrade(move |socket| handle_socket(socket, state))
+/// Optional socket peer IP (`None` when the server was mounted without `ConnectInfo`).
+pub struct PeerAddr(pub Option<IpAddr>);
+
+impl<S: Send + Sync> FromRequestParts<S> for PeerAddr {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        let peer = parts
+            .extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|ci| ci.0.ip());
+        Ok(PeerAddr(peer))
+    }
+}
+
+pub async fn ws_handler(
+    ws: WebSocketUpgrade,
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    PeerAddr(peer): PeerAddr,
+) -> Response {
+    let cf_ip = headers.get("cf-connecting-ip").and_then(|v| v.to_str().ok());
+    let xff = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok());
+    let client_key = client_key(peer, cf_ip, xff);
+    ws.on_upgrade(move |socket| handle_socket(socket, state, client_key))
+}
+
+/// Resolve the real client key for PIN lockout.
+///
+/// Forwarding headers are trusted only when the direct peer is a loopback proxy
+/// (`cloudflared` connects to `127.0.0.1:<PORT>`): Cloudflare sets
+/// `CF-Connecting-IP`, other local reverse proxies set `X-Forwarded-For`.
+/// LAN clients connecting directly have a non-loopback peer, so spoofed
+/// headers are ignored. Without this, every tunnel client would share the
+/// `127.0.0.1` bucket and five typos would lock out everyone.
+pub fn client_key(peer: Option<IpAddr>, cf_connecting_ip: Option<&str>, x_forwarded_for: Option<&str>) -> String {
+    let peer_is_loopback = peer.is_some_and(|ip| ip.is_loopback());
+    if peer_is_loopback {
+        if let Some(ip) = cf_connecting_ip.and_then(parse_ip) {
+            return ip.to_string();
+        }
+        if let Some(ip) = x_forwarded_for
+            .and_then(|raw| raw.split(',').next())
+            .and_then(parse_ip)
+        {
+            return ip.to_string();
+        }
+    }
+    match peer {
+        Some(ip) => ip.to_string(),
+        None => "unknown".to_string(),
+    }
+}
+
+fn parse_ip(raw: &str) -> Option<IpAddr> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return None;
+    }
+    trimmed.parse::<IpAddr>().ok()
 }
 
 struct Conn {
@@ -77,9 +137,25 @@ async fn close_with(socket: &mut WebSocket, code: u16, reason: &'static str) {
         .await;
 }
 
-async fn authenticate(socket: &mut WebSocket, state: &AppState) -> bool {
+async fn authenticate(socket: &mut WebSocket, state: &AppState, client_key: &str) -> bool {
     let deadline = Instant::now() + AUTH_TIMEOUT;
     let mut attempts = 0usize;
+
+    // Per-IP lockout (internet-facing connections): reject immediately while locked.
+    if let Some(remaining) = state.auth_throttle.locked_for(client_key, Instant::now()) {
+        let secs = remaining.as_secs().max(1);
+        let _ = send_value(
+            socket,
+            &json!({
+                "type": "auth_result", "ok": false, "code": "locked_out",
+                "attempts_left": 0, "retry_after_sec": secs,
+                "error": format!("PIN을 5회 틀려 이 기기 주소가 잠시 잠겼습니다. {secs}초 후 다시 시도하세요.")
+            }),
+        )
+        .await;
+        close_with(socket, WS_CLOSE_TOO_MANY_ATTEMPTS, "too many attempts").await;
+        return false;
+    }
 
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -120,6 +196,7 @@ async fn authenticate(socket: &mut WebSocket, state: &AppState) -> bool {
                 };
 
                 if constant_time_eq(pin.trim().as_bytes(), state.pin.as_bytes()) {
+                    state.auth_throttle.record_success(client_key);
                     let _ = send_value(
                         socket,
                         &json!({
@@ -135,6 +212,7 @@ async fn authenticate(socket: &mut WebSocket, state: &AppState) -> bool {
 
                 attempts += 1;
                 let left = MAX_AUTH_ATTEMPTS.saturating_sub(attempts);
+                state.auth_throttle.record_failure(client_key, Instant::now());
                 tokio::time::sleep(AUTH_FAILURE_DELAY).await;
                 if left > 0 {
                     let _ = send_value(
@@ -147,12 +225,17 @@ async fn authenticate(socket: &mut WebSocket, state: &AppState) -> bool {
                     )
                     .await;
                 } else {
+                    let retry_after = state
+                        .auth_throttle
+                        .locked_for(client_key, Instant::now())
+                        .map(|d| d.as_secs().max(1))
+                        .unwrap_or(300);
                     let _ = send_value(
                         socket,
                         &json!({
                             "type": "auth_result", "ok": false, "code": "locked_out",
-                            "attempts_left": 0,
-                            "error": "PIN을 5회 틀렸습니다. 페이지를 새로고침해 다시 시도하세요."
+                            "attempts_left": 0, "retry_after_sec": retry_after,
+                            "error": format!("PIN을 5회 틀렸습니다. {retry_after}초 후 다시 시도하세요.")
                         }),
                     )
                     .await;
@@ -326,7 +409,7 @@ async fn handle_text(socket: &mut WebSocket, text: &str, state: &Arc<AppState>, 
     }
 }
 
-async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>) {
+async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, client_key: String) {
     let hello = json!({
         "type": "hello", "app": APP_NAME, "version": VERSION, "hostname": state.hostname
     });
@@ -334,7 +417,7 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>) {
         return;
     }
 
-    if !authenticate(&mut socket, &state).await {
+    if !authenticate(&mut socket, &state, &client_key).await {
         let _ = socket.send(Message::Close(None)).await;
         return;
     }
@@ -427,4 +510,70 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>) {
         state.screen.remove_viewer(conn.id);
     }
     state.active_clients.fetch_sub(1, Ordering::AcqRel);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::AuthThrottle;
+    use std::str::FromStr;
+
+    #[test]
+    fn client_key_prefers_cf_header_only_from_loopback_proxy() {
+        let loopback = Some(IpAddr::from_str("127.0.0.1").unwrap());
+        assert_eq!(client_key(loopback, Some("203.0.113.7"), None), "203.0.113.7");
+        assert_eq!(
+            client_key(loopback, Some("203.0.113.7"), Some("198.51.100.9, 10.0.0.1")),
+            "203.0.113.7"
+        );
+        assert_eq!(
+            client_key(loopback, None, Some("198.51.100.9, 10.0.0.1")),
+            "198.51.100.9"
+        );
+        // Loopback without proxy headers (local browser/CLI) keeps the peer key.
+        assert_eq!(client_key(loopback, None, None), "127.0.0.1");
+        // Cloudflare sometimes sends a bracketed/garbage value → fall through to XFF/peer.
+        assert_eq!(
+            client_key(loopback, Some("not-an-ip"), Some("198.51.100.10")),
+            "198.51.100.10"
+        );
+        // Direct LAN peer: forwarding headers are untrusted and ignored.
+        let lan = Some(IpAddr::from_str("192.168.0.42").unwrap());
+        assert_eq!(client_key(lan, Some("203.0.113.7"), Some("198.51.100.9")), "192.168.0.42");
+        // IPv6 loopback + IPv6 CF header.
+        let v6 = Some(IpAddr::from_str("::1").unwrap());
+        assert_eq!(client_key(v6, Some("2001:db8::1"), None), "2001:db8::1");
+        assert_eq!(client_key(None, None, None), "unknown");
+    }
+
+    #[test]
+    fn auth_throttle_locks_single_key_and_resets_others() {
+        let throttle = AuthThrottle::new();
+        let t0 = Instant::now();
+        for i in 1..=4 {
+            assert_eq!(throttle.record_failure("203.0.113.7", t0), i);
+            assert!(throttle.locked_for("203.0.113.7", t0).is_none());
+        }
+        assert_eq!(throttle.record_failure("203.0.113.7", t0), 5);
+        let lock = throttle.locked_for("203.0.113.7", t0).expect("locked");
+        assert!(lock <= AuthThrottle::LOCKOUT && lock > Duration::from_secs(290), "{lock:?}");
+        // Another client IP is unaffected (tunnel clients no longer share 127.0.0.1).
+        assert!(throttle.locked_for("198.51.100.9", t0).is_none());
+        assert_eq!(throttle.record_failure("198.51.100.9", t0), 1);
+
+        // Lockout expires after LOCKOUT.
+        let after = t0 + AuthThrottle::LOCKOUT + Duration::from_secs(1);
+        assert!(throttle.locked_for("203.0.113.7", after).is_none());
+        assert_eq!(throttle.record_failure("203.0.113.7", after), 1);
+
+        // Success clears failures for that key.
+        throttle.record_failure("198.51.100.9", t0);
+        throttle.record_success("198.51.100.9");
+        assert_eq!(throttle.record_failure("198.51.100.9", t0), 1);
+
+        // Old failures outside WINDOW are discarded.
+        let later = after + AuthThrottle::WINDOW + Duration::from_secs(1);
+        assert_eq!(throttle.record_failure("203.0.113.7", later), 1);
+        assert_eq!(throttle.record_failure("203.0.113.7", later), 2);
+    }
 }

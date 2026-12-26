@@ -76,11 +76,66 @@ pub fn config_path() -> PathBuf {
     config_dir().join("config.json")
 }
 
+/// Persisted settings stored in `config.json` (`%APPDATA%\pc-iot-remote\config.json`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ConfigFile {
+    pub update_repo: Option<String>,
+    /// Start a Cloudflare Quick Tunnel on boot (`--tunnel` / `PC_REMOTE_TUNNEL=1`).
+    pub tunnel: bool,
+    /// External URL for a Cloudflare Named Tunnel / Tailscale / reverse proxy.
+    pub public_url: Option<String>,
+}
+
+/// Load every known setting; missing/invalid fields fall back to defaults.
+pub fn load_config(path: &Path) -> ConfigFile {
+    let mut cfg = ConfigFile::default();
+    let Ok(text) = fs::read_to_string(path) else {
+        return cfg;
+    };
+    let Ok(value) = serde_json::from_str::<Value>(&text) else {
+        return cfg;
+    };
+    cfg.update_repo = value
+        .get("update_repo")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| valid_repo(s));
+    cfg.tunnel = value.get("tunnel").and_then(Value::as_bool).unwrap_or(false);
+    cfg.public_url = value
+        .get("public_url")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty());
+    cfg
+}
+
+/// Write the whole config atomically-ish (create dir, then write JSON).
+pub fn save_config(path: &Path, cfg: &ConfigFile) -> Result<(), CmdError> {
+    if let Some(repo) = &cfg.update_repo {
+        if !valid_repo(repo) {
+            return Err(CmdError::invalid(
+                "update_repo 는 owner/repo 형식이어야 합니다 (예: Koharu81/pc-iot-remote).",
+            ));
+        }
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| CmdError::new("io_error", format!("설정 폴더 생성 실패: {e}")))?;
+    }
+    let mut body = serde_json::Map::new();
+    if let Some(repo) = &cfg.update_repo {
+        body.insert("update_repo".to_string(), json!(repo.trim()));
+    }
+    body.insert("tunnel".to_string(), json!(cfg.tunnel));
+    if let Some(url) = &cfg.public_url {
+        body.insert("public_url".to_string(), json!(url.trim()));
+    }
+    fs::write(path, Value::Object(body).to_string())
+        .map_err(|e| CmdError::new("io_error", format!("설정 저장 실패: {e}")))
+}
+
 pub fn load_update_repo(path: &Path) -> Option<String> {
-    let text = fs::read_to_string(path).ok()?;
-    let value: Value = serde_json::from_str(&text).ok()?;
-    let repo = value.get("update_repo")?.as_str()?.trim().to_string();
-    valid_repo(&repo).then_some(repo)
+    load_config(path).update_repo
 }
 
 pub fn save_update_repo(path: &Path, repo: &str) -> Result<(), CmdError> {
@@ -89,13 +144,9 @@ pub fn save_update_repo(path: &Path, repo: &str) -> Result<(), CmdError> {
             "update_repo 는 owner/repo 형식이어야 합니다 (예: Koharu81/pc-iot-remote).",
         ));
     }
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| CmdError::new("io_error", format!("설정 폴더 생성 실패: {e}")))?;
-    }
-    let body = json!({ "update_repo": repo.trim() }).to_string();
-    fs::write(path, body)
-        .map_err(|e| CmdError::new("io_error", format!("설정 저장 실패: {e}")))
+    let mut cfg = load_config(path);
+    cfg.update_repo = Some(repo.trim().to_string());
+    save_config(path, &cfg)
 }
 
 // ---------------------------------------------------------------------------
@@ -890,6 +941,31 @@ mod tests {
         assert_eq!(compare_versions("2.10.0", "2.9.9"), Ordering::Greater);
         assert_eq!(compare_versions("v2.0", "2.0.0"), Ordering::Equal);
         assert_eq!(compare_versions("3", "2.99.99"), Ordering::Greater);
+    }
+
+    #[test]
+    fn config_file_roundtrip_preserves_tunnel_fields() {
+        let dir = std::env::temp_dir().join(format!("pc-remote-cfg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("config.json");
+        let cfg = ConfigFile {
+            update_repo: Some("Koharu81/pc-iot-remote".to_string()),
+            tunnel: true,
+            public_url: Some("https://remote.koharu.live".to_string()),
+        };
+        save_config(&path, &cfg).unwrap();
+        assert_eq!(load_config(&path), cfg);
+        // Saving update_repo must not wipe tunnel/public_url.
+        save_update_repo(&path, "someone/other").unwrap();
+        let after = load_config(&path);
+        assert_eq!(after.update_repo.as_deref(), Some("someone/other"));
+        assert!(after.tunnel);
+        assert_eq!(after.public_url.as_deref(), Some("https://remote.koharu.live"));
+        // Missing or corrupt config falls back to defaults.
+        assert_eq!(load_config(&dir.join("missing.json")), ConfigFile::default());
+        std::fs::write(&path, "{not json").unwrap();
+        assert_eq!(load_config(&path), ConfigFile::default());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -3,10 +3,11 @@
 //! (mpsc per viewer, capture loop parked at zero viewers) and scheduled power
 //! actions.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 use sysinfo::System;
@@ -154,6 +155,95 @@ impl ScheduledEntry {
     }
 }
 
+/// Per-client-IP PIN failure tracking for internet-facing (tunnel) connections.
+///
+/// The key is the real client IP: `CF-Connecting-IP` (or the first
+/// `X-Forwarded-For` entry) when the direct peer is a loopback proxy such as
+/// `cloudflared`, otherwise the socket peer IP. This keeps a brute-force
+/// client behind the tunnel locked out without locking out everyone else
+/// (all tunnel connections arrive from 127.0.0.1).
+pub struct AuthThrottle {
+    max_failures: u32,
+    window: Duration,
+    lockout: Duration,
+    entries: Mutex<HashMap<String, FailureRecord>>,
+}
+
+#[derive(Clone, Copy)]
+struct FailureRecord {
+    failures: u32,
+    first_at: Instant,
+    locked_until: Option<Instant>,
+}
+
+impl Default for AuthThrottle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AuthThrottle {
+    pub const MAX_FAILURES: u32 = 5;
+    pub const WINDOW: Duration = Duration::from_secs(600);
+    pub const LOCKOUT: Duration = Duration::from_secs(300);
+
+    pub fn new() -> Self {
+        Self {
+            max_failures: Self::MAX_FAILURES,
+            window: Self::WINDOW,
+            lockout: Self::LOCKOUT,
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Remaining lockout for `key`, or `None` when the client may try again.
+    pub fn locked_for(&self, key: &str, now: Instant) -> Option<Duration> {
+        let mut map = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        let rec = map.get(key)?;
+        if let Some(until) = rec.locked_until {
+            if until > now {
+                return Some(until - now);
+            }
+            // Lockout expired → fresh slate.
+            map.remove(key);
+            return None;
+        }
+        if now.duration_since(rec.first_at) > self.window {
+            map.remove(key);
+        }
+        None
+    }
+
+    /// Record one wrong PIN; returns the failure count in the current window.
+    /// Reaching `max_failures` locks this client key out for `lockout`.
+    pub fn record_failure(&self, key: &str, now: Instant) -> u32 {
+        let mut map = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        if map.len() > 1024 {
+            map.retain(|_, r| {
+                r.locked_until.is_some_and(|u| u > now) || now.duration_since(r.first_at) <= self.window
+            });
+        }
+        let rec = map.entry(key.to_string()).or_insert(FailureRecord {
+            failures: 0,
+            first_at: now,
+            locked_until: None,
+        });
+        if rec.locked_until.is_none() && now.duration_since(rec.first_at) > self.window {
+            rec.failures = 0;
+            rec.first_at = now;
+        }
+        rec.failures = rec.failures.saturating_add(1);
+        if rec.failures >= self.max_failures {
+            rec.locked_until = Some(now + self.lockout);
+        }
+        rec.failures
+    }
+
+    pub fn record_success(&self, key: &str) {
+        self.entries.lock().unwrap_or_else(|p| p.into_inner()).remove(key);
+    }
+}
+
 pub struct AppState {
     pub pin: String,
     pub hostname: String,
@@ -170,6 +260,14 @@ pub struct AppState {
     schedule_seq: AtomicU64,
     pub update_repo: Mutex<String>,
     pub config_path: PathBuf,
+    /// Current Cloudflare Quick Tunnel URL (`https://*.trycloudflare.com`), if any.
+    pub tunnel_url: Mutex<Option<String>>,
+    /// Configured external URL (Named Tunnel / Tailscale / reverse proxy).
+    pub public_url: Mutex<Option<String>>,
+    /// Whether a Quick Tunnel is enabled/requested for this run.
+    pub tunnel_enabled: AtomicBool,
+    /// Per-client-IP PIN lockout (internet-facing connections).
+    pub auth_throttle: AuthThrottle,
     /// Notified when the server should exit gracefully (after `update.apply`).
     pub shutdown: Notify,
 }
@@ -203,6 +301,10 @@ impl AppState {
             schedule_seq: AtomicU64::new(1),
             update_repo: Mutex::new(repo),
             config_path,
+            tunnel_url: Mutex::new(None),
+            public_url: Mutex::new(None),
+            tunnel_enabled: AtomicBool::new(false),
+            auth_throttle: AuthThrottle::new(),
             shutdown: Notify::new(),
         }
     }
@@ -223,11 +325,51 @@ impl AppState {
             "update_check": true,
             "update_apply": windows,
             "schedule": windows,
+            "tunnel": true,
         })
     }
 
     pub fn update_repo(&self) -> String {
         self.update_repo.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    pub fn set_tunnel_url(&self, url: Option<String>) {
+        *self.tunnel_url.lock().unwrap_or_else(|p| p.into_inner()) = url;
+    }
+
+    pub fn tunnel_url(&self) -> Option<String> {
+        self.tunnel_url.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    pub fn set_public_url(&self, url: Option<String>) {
+        *self.public_url.lock().unwrap_or_else(|p| p.into_inner()) = url;
+    }
+
+    pub fn public_url(&self) -> Option<String> {
+        self.public_url.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    /// Best external URL to hand to the phone: explicit public URL first, then Quick Tunnel.
+    pub fn remote_url(&self) -> Option<String> {
+        self.public_url().or_else(|| self.tunnel_url())
+    }
+
+    pub fn tunnel_enabled(&self) -> bool {
+        self.tunnel_enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn set_tunnel_enabled(&self, enabled: bool) {
+        self.tunnel_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Persist tunnel settings alongside update_repo in config.json.
+    pub fn save_tunnel_config(&self) -> Result<(), crate::control::CmdError> {
+        let cfg = update::ConfigFile {
+            update_repo: Some(self.update_repo()),
+            tunnel: self.tunnel_enabled(),
+            public_url: self.public_url(),
+        };
+        update::save_config(&self.config_path, &cfg)
     }
 
     pub fn set_update_repo(&self, repo: &str) -> Result<(), crate::control::CmdError> {

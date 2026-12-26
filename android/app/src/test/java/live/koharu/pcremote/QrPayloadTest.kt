@@ -199,4 +199,70 @@ class QrPayloadTest {
         assertTrue(!old.available)
         assertNull(old.sha256)
     }
+    @Test
+    fun parsesExternalTunnelUrlInPairUri() {
+        val p = QrPayload.parse("pcremote://pair?url=https%3A%2F%2Fbrave-tiger-4821.trycloudflare.com&pin=482913&ver=3.2.0")
+        assertNotNull(p)
+        assertEquals("brave-tiger-4821.trycloudflare.com", p!!.host)
+        assertEquals(443, p.port)
+        assertEquals("482913", p.pin)
+        assertEquals("3.2.0", p.version)
+        assertEquals("https", p.scheme)
+        assertEquals("https://brave-tiger-4821.trycloudflare.com", p.serverAddress)
+
+        // Custom port + named tunnel domain
+        val named = QrPayload.parse("pcremote://pair?url=https%3A%2F%2Fremote.koharu.live%3A8443&pin=123456&ver=3.2.0")
+        assertNotNull(named)
+        assertEquals("remote.koharu.live", named!!.host)
+        assertEquals(8443, named.port)
+        assertEquals("https://remote.koharu.live:8443", named.serverAddress)
+
+        // wss:// URL inside url=
+        val wss = QrPayload.parse("pcremote://pair?url=wss%3A%2F%2Fremote.koharu.live%2Fws&pin=123456")
+        assertNotNull(wss)
+        assertEquals("wss", wss!!.scheme)
+        assertEquals("wss://remote.koharu.live", wss.serverAddress)
+
+        // PIN can come from inside the url= query when the outer pin is absent
+        val innerPin = QrPayload.parse("pcremote://pair?url=https%3A%2F%2Fabc.trycloudflare.com%2F%3Fpin%3D654321")
+        assertNotNull(innerPin)
+        assertEquals("654321", innerPin!!.pin)
+        assertEquals("https://abc.trycloudflare.com", innerPin.serverAddress)
+
+        // url= without any PIN is rejected
+        assertNull(QrPayload.parse("pcremote://pair?url=https%3A%2F%2Fabc.trycloudflare.com"))
+        assertNull(QrPayload.parse("pcremote://pair?url=ftp%3A%2F%2Fabc.trycloudflare.com&pin=123456"))
+    }
+
+    @Test
+    fun parsesDirectHttpsAndWssUrlsWithPin() {
+        val https = QrPayload.parse("https://brave-tiger-4821.trycloudflare.com/?pin=482913")
+        assertNotNull(https)
+        assertEquals("brave-tiger-4821.trycloudflare.com", https!!.host)
+        assertEquals(443, https.port)
+        assertEquals("https", https.scheme)
+        assertEquals("482913", https.pin)
+        assertEquals("https://brave-tiger-4821.trycloudflare.com", https.serverAddress)
+
+        val customPort = QrPayload.parse("https://remote.koharu.live:8443/ws?pin=123456")
+        assertNotNull(customPort)
+        assertEquals(8443, customPort!!.port)
+        assertEquals("https://remote.koharu.live:8443", customPort.serverAddress)
+
+        val wss = QrPayload.parse("wss://remote.koharu.live/ws?pin=123456")
+        assertNotNull(wss)
+        assertEquals("wss", wss!!.scheme)
+        assertEquals(443, wss.port)
+        assertEquals("wss://remote.koharu.live", wss.serverAddress)
+
+        val barePairPin = QrPayload.parse("https://abc.trycloudflare.com/?pair=123456")
+        assertNotNull(barePairPin)
+        assertEquals("123456", barePairPin!!.pin)
+        assertEquals("https", barePairPin.scheme)
+
+        // https URL without any PIN is not a pairing payload
+        assertNull(QrPayload.parse("https://abc.trycloudflare.com/"))
+        assertNull(QrPayload.parse("wss://remote.koharu.live/ws"))
+    }
+
 }

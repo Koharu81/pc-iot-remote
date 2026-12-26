@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 
 use crate::schedule::{self, PowerExec};
 use crate::state::AppState;
-use crate::{fsops, input, platform, procs, screen, shell, update, MAX_CLIPBOARD_CHARS};
+use crate::{fsops, input, platform, procs, screen, shell, tunnel, update, MAX_CLIPBOARD_CHARS};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CmdError {
@@ -177,14 +177,57 @@ pub async fn handle_command(msg: &Value, state: &Arc<AppState>) -> Value {
             "os": state.os_label,
             "platform": std::env::consts::OS,
             "update_repo": state.update_repo(),
+            "tunnel": state.tunnel_enabled(),
+            "tunnel_url": state.tunnel_url(),
+            "public_url": state.public_url(),
+            "remote_url": state.remote_url(),
         })),
-        "settings.get" => Ok(json!({ "update_repo": state.update_repo() })),
+        "settings.get" => Ok(json!({
+            "update_repo": state.update_repo(),
+            "tunnel": state.tunnel_enabled(),
+            "tunnel_url": state.tunnel_url(),
+            "public_url": state.public_url(),
+            "remote_url": state.remote_url(),
+        })),
         "settings.set" => {
             let key = msg.get("key").and_then(Value::as_str).unwrap_or("");
             match key {
                 "update_repo" => match msg.get("value").and_then(Value::as_str) {
-                    Some(value) => state.set_update_repo(value).map(|_| json!({ "update_repo": state.update_repo() })),
+                    Some(value) => state.set_update_repo(value).map(|_| json!({
+                        "update_repo": state.update_repo(),
+                        "tunnel": state.tunnel_enabled(),
+                        "public_url": state.public_url(),
+                    })),
                     None => Err(CmdError::invalid("value (owner/repo 문자열) 가 필요합니다.")),
+                },
+                "public_url" => {
+                    let raw = match msg.get("value") {
+                        None | Some(Value::Null) => Some(""),
+                        Some(Value::String(s)) => Some(s.as_str()),
+                        Some(_) => return result_json(id, cmd, Err(CmdError::invalid("value (외부 주소 문자열, 빈 값=해제) 가 필요합니다."))),
+                    };
+                    let normalized = match raw.map(str::trim).filter(|s| !s.is_empty()) {
+                        Some(url) => match tunnel::normalize_public_url(url) {
+                            Ok(u) => Some(u),
+                            Err(e) => return result_json(id, cmd, Err(CmdError::invalid(e))),
+                        },
+                        None => None,
+                    };
+                    state.set_public_url(normalized.clone());
+                    state.save_tunnel_config().map(|_| json!({
+                        "public_url": state.public_url(),
+                        "remote_url": state.remote_url(),
+                    }))
+                }
+                "tunnel" => match msg.get("value").and_then(Value::as_bool) {
+                    Some(enabled) => {
+                        state.set_tunnel_enabled(enabled);
+                        state.save_tunnel_config().map(|_| json!({
+                            "tunnel": state.tunnel_enabled(),
+                            "note": "tunnel 설정은 다음 서버 시작부터 적용됩니다.",
+                        }))
+                    }
+                    None => Err(CmdError::invalid("value (true/false) 가 필요합니다.")),
                 },
                 other => Err(CmdError::invalid(format!("알 수 없는 설정 키: {other}"))),
             }
@@ -509,8 +552,26 @@ mod tests {
         assert_eq!(r["ok"], true);
         assert_eq!(r["data"]["version"], crate::VERSION);
         assert_eq!(r["data"]["name"], crate::APP_NAME);
+        // v3.2.0 tunnel fields are always present (null until configured/started).
+        assert!(r["data"].get("tunnel_url").is_some());
+        assert!(r["data"].get("remote_url").is_some());
         let r = result_of(&state, "settings.get", json!({}));
         assert!(r["data"]["update_repo"].as_str().unwrap().contains('/'));
+        assert!(r["data"].get("public_url").is_some());
+        assert_eq!(r["data"]["tunnel_url"], Value::Null);
+        let r = result_of(&state, "settings.set", json!({ "key": "public_url", "value": "https://remote.koharu.live/" }));
+        assert_eq!(r["data"]["public_url"], "https://remote.koharu.live");
+        assert_eq!(r["data"]["remote_url"], "https://remote.koharu.live");
+        let r = result_of(&state, "settings.set", json!({ "key": "public_url", "value": "ftp://bad" }));
+        assert_eq!(r["code"], "invalid_value");
+        let r = result_of(&state, "settings.set", json!({ "key": "public_url", "value": "" }));
+        assert_eq!(r["data"]["public_url"], Value::Null);
+        let r = result_of(&state, "settings.set", json!({ "key": "tunnel", "value": true }));
+        assert_eq!(r["ok"], true);
+        assert_eq!(r["data"]["tunnel"], true);
+        // Restore the persisted config so later runs/tests start from the LAN-only default.
+        let r = result_of(&state, "settings.set", json!({ "key": "tunnel", "value": false }));
+        assert_eq!(r["data"]["tunnel"], false);
         let r = result_of(&state, "settings.set", json!({ "key": "update_repo", "value": "Koharu81/pc-iot-remote" }));
         assert_eq!(r["ok"], true);
         assert_eq!(r["data"]["update_repo"], "Koharu81/pc-iot-remote");

@@ -184,7 +184,8 @@ class PlannerTest {
         assertEquals("ws://192.168.0.12:8765/ws", normalizeWsUrl("  http://192.168.0.12:8765/  "))
         assertEquals("ws://192.168.0.12:8765/ws", normalizeWsUrl("ws://192.168.0.12:8765/ws"))
         assertEquals("wss://pc.example.com:8765/ws", normalizeWsUrl("https://pc.example.com:8765"))
-        assertEquals("ws://192.168.0.12:80/ws", normalizeWsUrl("192.168.0.12"))
+        // v3.2.0: bare LAN IP defaults to the server port 8765 (no scheme input).
+        assertEquals("ws://192.168.0.12:8765/ws", normalizeWsUrl("192.168.0.12"))
         assertEquals("ws://[::1]:8765/ws", normalizeWsUrl("[::1]:8765"))
         assertNull(normalizeWsUrl("   "))
         assertNull(normalizeWsUrl("ftp://example.com"))

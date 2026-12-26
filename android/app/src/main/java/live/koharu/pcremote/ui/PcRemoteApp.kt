@@ -1,5 +1,8 @@
 package live.koharu.pcremote.ui
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -104,6 +107,7 @@ fun PcRemoteApp(vm: PcRemoteViewModel = viewModel()) {
                     if (state.showQrScanner) {
                         QrScanScreen(
                             onParsed = { payload -> vm.onQrParsed(payload) },
+                            onPhotoPicked = { uri -> vm.onPhotoQrSelected(uri) },
                             onClose = { vm.closeQrScanner() },
                         )
                     }
@@ -177,6 +181,9 @@ private fun ConnectPanel(state: UiState, vm: PcRemoteViewModel) {
         state.connState == ConnState.AUTHENTICATING ||
         state.connState == ConnState.RECONNECTING
     val keyboard = LocalSoftwareKeyboardController.current
+    val photoPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if (uri != null) vm.onPhotoQrSelected(uri)
+    }
     val fieldColors = OutlinedTextFieldDefaults.colors(
         focusedBorderColor = MaterialTheme.colorScheme.primary,
         unfocusedBorderColor = Color.Transparent,
@@ -194,23 +201,39 @@ private fun ConnectPanel(state: UiState, vm: PcRemoteViewModel) {
         SectionCard {
             Text("PC 연결", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
             Text(
-                text = "PC에서 pc-iot-remote.exe를 실행하면 터미널에 QR 코드와 6자리 PIN이 표시됩니다. 같은 Wi‑Fi에서 QR을 촬영하거나 주소·PIN을 직접 입력하세요.",
+                text = "PC에서 pc-iot-remote.exe를 실행하면 터미널에 QR 코드와 6자리 PIN이 표시됩니다. 같은 Wi‑Fi에서는 192.168.0.10:8765, 밖(LTE/5G)에서는 --tunnel로 표시되는 https://xxx.trycloudflare.com 주소를 입력하세요. QR은 카메라로 촬영하거나 사진에서 읽을 수 있습니다.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            OutlinedButton(
-                onClick = { vm.openQrScanner() },
+            Row(
                 modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(12.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text("QR 촬영으로 자동 연결", fontWeight = FontWeight.SemiBold)
+                OutlinedButton(
+                    onClick = { vm.openQrScanner() },
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(12.dp),
+                ) {
+                    Text("QR 촬영", fontWeight = FontWeight.SemiBold, maxLines = 1)
+                }
+                OutlinedButton(
+                    onClick = {
+                        photoPicker.launch(
+                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                        )
+                    },
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(12.dp),
+                ) {
+                    Text("사진에서 QR 읽기", fontWeight = FontWeight.SemiBold, maxLines = 1)
+                }
             }
             OutlinedTextField(
                 value = state.serverUrl,
                 onValueChange = vm::onServerUrlChange,
                 modifier = Modifier.fillMaxWidth(),
                 label = { Text("PC 주소") },
-                placeholder = { Text("192.168.0.12:8765") },
+                placeholder = { Text("192.168.0.12:8765 · https://xxx.trycloudflare.com") },
                 singleLine = true,
                 shape = RoundedCornerShape(12.dp),
                 colors = fieldColors,

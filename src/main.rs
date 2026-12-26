@@ -31,11 +31,13 @@ mod sha256;
 mod shell;
 mod state;
 mod telemetry;
+mod tunnel;
 mod update;
 mod wol;
 mod ws;
 
 use std::io::IsTerminal;
+use std::net::SocketAddr;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -143,6 +145,38 @@ fn run_wol(mac: &str, broadcast: &str, port: u16) -> ExitCode {
 }
 
 async fn run_server(args: Args, pin: String, repo: String) -> ExitCode {
+    // External access settings: CLI flag > env > config.json.
+    let cfg_path = update::config_path();
+    let cfg = update::load_config(&cfg_path);
+    let env_tunnel = args::env_truthy(std::env::var("PC_REMOTE_TUNNEL").ok().as_deref());
+    let cli_public = args.public_url.clone().filter(|s| !s.trim().is_empty());
+    let env_public = std::env::var("PC_REMOTE_PUBLIC_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let tunnel_enabled = args.tunnel || env_tunnel || cfg.tunnel;
+    let public_raw = cli_public.clone().or(env_public).or(cfg.public_url.clone());
+    let public_url = match public_raw {
+        Some(raw) => match tunnel::normalize_public_url(&raw) {
+            Ok(url) => Some(url),
+            Err(msg) => {
+                eprintln!("오류: {msg}");
+                return ExitCode::from(2);
+            }
+        },
+        None => None,
+    };
+    // Remember CLI-provided tunnel/public URL so the next plain launch keeps them.
+    if args.tunnel || cli_public.is_some() {
+        let merged = update::ConfigFile {
+            update_repo: Some(repo.clone()),
+            tunnel: tunnel_enabled,
+            public_url: public_url.clone(),
+        };
+        if let Err(err) = update::save_config(&cfg_path, &merged) {
+            eprintln!("설정 저장 실패: {}", err.message);
+        }
+    }
+
     let listener = match TcpListener::bind((args.host.as_str(), args.port)).await {
         Ok(listener) => listener,
         Err(err) => {
@@ -159,6 +193,8 @@ async fn run_server(args: Args, pin: String, repo: String) -> ExitCode {
     enable_windows_vt();
 
     let state = Arc::new(AppState::new(pin.clone()));
+    state.set_tunnel_enabled(tunnel_enabled);
+    state.set_public_url(public_url.clone());
     // CLI flag persists to the settings file; env override stays in memory unless saved via settings.set.
     if let Some(cli_repo) = args.update_repo.clone() {
         if let Err(err) = state.set_update_repo(&cli_repo) {
@@ -174,15 +210,93 @@ async fn run_server(args: Args, pin: String, repo: String) -> ExitCode {
     let show_qr = !args.no_qr && (args.qr || std::io::stdout().is_terminal());
     print_banner(&args.host, bound_port, &pin, show_qr, &state);
 
+    // External (LTE/5G) access: named/public URL immediately, or Quick Tunnel once cloudflared reports a URL.
+    let mut tunnel_proc: Option<tunnel::TunnelProcess> = None;
+    if let Some(url) = public_url.clone() {
+        print_external_banner(&url, &pin, show_qr);
+    } else if tunnel_enabled {
+        println!();
+        println!("  외부 접속(Cloudflare Quick Tunnel) 시작 중… 잠시 후 외부 주소와 QR이 표시됩니다.");
+        let tunnel_host = match args.host.as_str() {
+            "" | "0.0.0.0" | "::" => "127.0.0.1".to_string(),
+            "::1" => "[::1]".to_string(),
+            h if h.contains(':') && !h.starts_with('[') => format!("[{h}]"),
+            h => h.to_string(),
+        };
+        let local_url = format!("http://{tunnel_host}:{bound_port}");
+        tunnel_proc = start_quick_tunnel(state.clone(), &local_url, pin.clone(), show_qr);
+    }
+
     let app = assets::router(state.clone());
     let shutdown_state = state.clone();
-    let server = axum::serve(listener, app).with_graceful_shutdown(shutdown_signal(shutdown_state));
-    if let Err(err) = server.await {
+    let server = axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal(shutdown_state));
+    let result = server.await;
+    if let Some(proc) = tunnel_proc.as_ref() {
+        if let Some(url) = proc.url() {
+            println!("외부 터널 종료: {url}");
+        }
+        proc.stop();
+    }
+    if let Err(err) = result {
         eprintln!("서버 오류: {err}");
         return ExitCode::FAILURE;
     }
     println!("서버를 종료했습니다.");
     ExitCode::SUCCESS
+}
+
+/// Spawn `cloudflared` for a Quick Tunnel; returns None (LAN server keeps running) when missing/failed.
+fn start_quick_tunnel(
+    state: Arc<AppState>,
+    local_url: &str,
+    pin: String,
+    show_qr: bool,
+) -> Option<tunnel::TunnelProcess> {
+    let Some(bin) = tunnel::locate_cloudflared() else {
+        println!("  {}", tunnel::INSTALL_HINT);
+        println!("  LAN 주소·QR은 그대로 사용할 수 있습니다. 외부 접속 없이 계속 실행합니다.");
+        return None;
+    };
+    let st = state.clone();
+    match tunnel::TunnelProcess::spawn(&bin, local_url, move |url| {
+        st.set_tunnel_url(Some(url.clone()));
+        print_external_banner(&url, &pin, show_qr);
+    }) {
+        Ok(proc) => Some(proc),
+        Err(err) => {
+            eprintln!("  외부 터널 시작 실패: {err}");
+            println!("  LAN 서버는 계속 실행합니다.");
+            None
+        }
+    }
+}
+
+/// Print the external (LTE/5G) URL, pairing URI and its QR code.
+fn print_external_banner(url: &str, pin: &str, show_qr: bool) {
+    let base = url.trim_end_matches('/');
+    let uri = tunnel::external_pairing_uri(base, pin, VERSION);
+    let line = "=".repeat(56);
+    println!();
+    println!("{line}");
+    println!("  외부 접속 주소 (LTE/5G · 인터넷): {base}");
+    println!("  외부 페어링 URI: {uri}");
+    println!("  브라우저 PWA: {base}/?pin={pin}");
+    if show_qr {
+        println!("  외부 QR — Android 앱 [QR 촬영] 또는 [사진에서 QR 읽기]로 스캔:");
+        match qr::render_qr_ansi(&uri) {
+            Some(art) => {
+                print!("{art}");
+                println!();
+            }
+            None => println!("  (외부 QR을 만들지 못했습니다)\n"),
+        }
+    }
+    println!("  보안: 이 주소는 PC를 인터넷에 노출합니다. 6자리 PIN을 유지하고, 5회 오답 시 해당 IP가 5분 잠깁니다.");
+    println!("{line}");
 }
 
 /// `pcremote://pair?host=<LAN_IP>&port=<PORT>&pin=<PIN>&ver=<VERSION>`
@@ -243,6 +357,9 @@ fn print_banner(host: &str, port: u16, pin: &str, show_qr: bool, state: &AppStat
             None => println!("  (QR을 만들지 못했습니다)\n"),
         }
         println!("  (브라우저 PWA 로그인용: {pwa_pair_url})");
+    }
+    if state.tunnel_enabled() || state.public_url().is_some() {
+        println!("  외부(LTE/5G) 접속 설정이 켜져 있습니다 — 아래에 표시되는 외부 접속 주소·외부 QR을 사용하세요.");
     }
     println!("  Android 앱(live.koharu.pcremote)에서도 같은 주소·PIN 또는 위 QR로 연결할 수 있습니다.");
     println!("  종료: Ctrl+C");

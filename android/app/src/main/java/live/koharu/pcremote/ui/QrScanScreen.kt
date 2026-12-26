@@ -2,7 +2,9 @@ package live.koharu.pcremote.ui
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
@@ -10,6 +12,7 @@ import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -25,6 +28,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -58,11 +62,15 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Full-screen CameraX + ML Kit barcode scanner for the PC pairing QR
- * (`pcremote://pair?host=..&port=..&pin=..` or `http://ip:port/?pin=...`).
+ * (`pcremote://pair?host=..&port=..&pin=..`, `pcremote://pair?url=https%3A%2F%2F...`
+ * or `https://.../?pin=...`). Also offers `사진에서 QR 읽기` (Android Photo
+ * Picker — zero storage permissions) everywhere in this screen, including when
+ * the camera permission is denied.
  */
 @Composable
 fun QrScanScreen(
     onParsed: (PairPayload) -> Unit,
+    onPhotoPicked: (Uri) -> Unit,
     onClose: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -75,6 +83,12 @@ fun QrScanScreen(
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         hasPermission = granted
         permissionDenied = !granted
+    }
+    val photoPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if (uri != null) onPhotoPicked(uri)
+    }
+    val pickFromGallery: () -> Unit = {
+        photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
     }
 
     LaunchedEffect(Unit) {
@@ -108,7 +122,19 @@ fun QrScanScreen(
                         fontWeight = FontWeight.SemiBold,
                         textAlign = TextAlign.Center,
                     )
-                    Spacer(Modifier.height(8.dp))
+                    Spacer(Modifier.height(10.dp))
+                    Button(
+                        onClick = pickFromGallery,
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = Color(0xFF2C2C2E),
+                            contentColor = Color.White,
+                        ),
+                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.4f)),
+                    ) {
+                        Text("사진에서 QR 읽기", fontWeight = FontWeight.SemiBold)
+                    }
+                    Spacer(Modifier.height(4.dp))
                     TextButton(onClick = onClose) {
                         Text("닫기", color = Color.White, fontWeight = FontWeight.Bold)
                     }
@@ -150,6 +176,19 @@ fun QrScanScreen(
                     }
                     Spacer(Modifier.height(8.dp))
                 }
+                // Gallery QR works without any camera permission.
+                Button(
+                    onClick = pickFromGallery,
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Color(0xFF2C2C2E),
+                        contentColor = Color.White,
+                    ),
+                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.4f)),
+                ) {
+                    Text("사진에서 QR 읽기", fontWeight = FontWeight.SemiBold)
+                }
+                Spacer(Modifier.height(8.dp))
                 Row(horizontalArrangement = Arrangement.Center) {
                     TextButton(onClick = onClose) {
                         Text("닫기", color = Color.White)

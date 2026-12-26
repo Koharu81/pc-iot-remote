@@ -11,6 +11,10 @@ pub struct Args {
     pub broadcast: String,
     pub wol_port: u16,
     pub update_repo: Option<String>,
+    /// Expose this PC over the internet through a Cloudflare Quick Tunnel (`cloudflared`).
+    pub tunnel: bool,
+    /// User-supplied external URL (Cloudflare Named Tunnel / Tailscale / reverse proxy).
+    pub public_url: Option<String>,
     pub check_update: bool,
     pub update: bool,
     pub help: bool,
@@ -29,6 +33,8 @@ impl Default for Args {
             broadcast: "255.255.255.255".to_string(),
             wol_port: 9,
             update_repo: None,
+            tunnel: false,
+            public_url: None,
             check_update: false,
             update: false,
             help: false,
@@ -62,6 +68,8 @@ impl Args {
                         .map_err(|_| format!("--wol-port 값이 올바르지 않습니다: {raw}"))?;
                 }
                 "--update-repo" => args.update_repo = Some(next_value(&mut iter, "--update-repo")?),
+                "--tunnel" => args.tunnel = true,
+                "--public-url" => args.public_url = Some(next_value(&mut iter, "--public-url")?),
                 "--check-update" => args.check_update = true,
                 "--update" => args.update = true,
                 "-h" | "--help" => args.help = true,
@@ -97,6 +105,10 @@ pub fn help_text() -> &'static str {
        --wol-port <포트>       WOL UDP 포트 (기본 9)\n\
        --update-repo <o/r>     자동 업데이트 GitHub 저장소 (owner/repo, 설정에 저장)\n\
                                기본값: Koharu81/pc-iot-remote, 환경변수 PC_REMOTE_UPDATE_REPO\n\
+       --tunnel                Cloudflare Quick Tunnel(cloudflared)을 실행해 LTE/5G 외부 주소·QR 생성\n\
+                               환경변수 PC_REMOTE_TUNNEL=1·config.json 의 tunnel 로도 활성화\n\
+       --public-url <URL>      직접 운영하는 외부 주소(Cloudflare Named Tunnel·Tailscale·리버스 프록시)\n\
+                               예: https://remote.koharu.live · 환경변수 PC_REMOTE_PUBLIC_URL\n\
        --check-update          최신 GitHub 릴리스를 확인하고 종료 (업데이트 있으면 종료 코드 1)\n\
        --update                최신 릴리스를 내려받아 검증하고 실행 파일을 교체·재시작 (Windows)\n\
        -V, --version           버전 출력\n\
@@ -118,6 +130,14 @@ pub fn resolve_pin(cli_pin: Option<&str>, env_pin: Option<&str>) -> Result<Strin
             Ok(pin)
         }
     }
+}
+
+/// True for `1`, `true`, `yes`, `on` (case-insensitive) — used for env/config flags.
+pub fn env_truthy(value: Option<&str>) -> bool {
+    matches!(
+        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "true" | "yes" | "on")
+    )
 }
 
 fn generate_pin() -> String {
@@ -183,6 +203,24 @@ mod tests {
     }
 
     #[test]
+    fn parses_tunnel_and_public_url_flags() {
+        let a = Args::parse_from(
+            vec!["--tunnel", "--public-url", "https://remote.koharu.live"]
+                .into_iter()
+                .map(String::from),
+        )
+        .unwrap();
+        assert!(a.tunnel);
+        assert_eq!(a.public_url.as_deref(), Some("https://remote.koharu.live"));
+        assert!(Args::parse_from(vec!["--public-url".to_string()]).is_err());
+        assert!(env_truthy(Some("1")));
+        assert!(env_truthy(Some(" TRUE ")));
+        assert!(env_truthy(Some("yes")));
+        assert!(!env_truthy(Some("0")));
+        assert!(!env_truthy(None));
+    }
+
+    #[test]
     fn rejects_unknown_and_missing_values() {
         assert!(Args::parse_from(vec!["--bogus".to_string()]).is_err());
         assert!(Args::parse_from(vec!["--port".to_string()]).is_err());
@@ -191,7 +229,7 @@ mod tests {
 
     #[test]
     fn help_mentions_v2_flags() {
-        for flag in ["--update-repo", "--check-update", "--update", "--wol", "--pin"] {
+        for flag in ["--update-repo", "--check-update", "--update", "--wol", "--pin", "--tunnel", "--public-url"] {
             assert!(help_text().contains(flag), "{flag}");
         }
     }

@@ -1,6 +1,6 @@
-# PC IoT Remote v3.1.0
+# PC IoT Remote v3.2.0
 
-추가 하드웨어 없이 **Rust 단일 바이너리 PC 서버 + 폰(Android 앱 / PWA)** 로 PC 상태 확인·전원 예약·원격 화면·마우스/키보드·셸/파일 제어·온디바이스 AI 비서·알림 요약·QR 페어링·자동 업데이트까지 하는 로컬 WebSocket 리모컨.
+추가 하드웨어 없이 **Rust 단일 바이너리 PC 서버 + 폰(Android 앱 / PWA)** 로 PC 상태 확인·전원 예약·원격 화면·마우스/키보드·셸/파일 제어·온디바이스 AI 비서·알림 요약·QR 페어링·**LTE/5G 외부 접속(Cloudflare Tunnel)·사진에서 QR 읽기**·자동 업데이트까지 하는 로컬 WebSocket 리모컨.
 
 ```
 pc-iot-remote/
@@ -13,13 +13,14 @@ pc-iot-remote/
 │   ├─ input.rs                          SendInput 마우스/키보드(유니코드 한글 입력, 키 조합 파서)
 │   ├─ shell.rs, fsops.rs, procs.rs      셸 실행(타임아웃·출력 상한), 파일 CRUD(원자적 쓰기), 프로세스 목록/종료, 앱 실행/URL 열기
 │   ├─ update.rs, sha256.rs              GitHub Releases 확인/다운로드/SHA-256 검증/Windows 자기 교체 + 재시작
+│   ├─ tunnel.rs                         Cloudflare Quick Tunnel(cloudflared) 자식 프로세스·외부 URL/QR·공개 URL 검증
 │   ├─ state.rs, telemetry.rs, platform.rs, gpu.rs, qr.rs, wol.rs, netinfo.rs, assets.rs
 ├─ static/                               임베드 PWA (텔레메트리 + 전원 지연/예약 + 원격 화면·터치패드·키보드 + ?pair= 페어링)
-├─ tests/e2e.rs                          실제 바이너리를 띄우는 HTTP/WebSocket E2E 테스트 (16개)
+├─ tests/e2e.rs                          실제 바이너리를 띄우는 HTTP/WebSocket E2E 테스트 (18개)
 ├─ build-windows.bat, start.bat          Windows 빌드 / 실행 스크립트
 ├─ pc-iot-remote.exe                     (GitHub Release 자산) Windows x64 실행 파일
 ├─ .github/workflows/release.yml         v* 태그 → exe + apk + SHA256SUMS.txt 자동 릴리스
-└─ android/                              Android 네이티브 앱 (Kotlin + Compose + Gemini Nano + CameraX/ML Kit QR + 알림 리스너)
+└─ android/                              Android 네이티브 앱 (Kotlin + Compose + Gemini Nano + CameraX/ML Kit QR + 사진 QR + 알림 리스너)
 ```
 
 ---
@@ -32,10 +33,11 @@ pc-iot-remote/
    - **뷰어별 독립 스트림 설정**: 각 연결이 자기 `ScreenConfig` 를 가지며(`fps` 1~15, `quality` 10~95, `scale` 0.25~1.0, `monitor` 0~15 로 클램프), 같은 설정끼리 묶어 캡처합니다. 한 뷰어가 탭을 나가거나 화면 설정을 바꿔도 다른 뷰어의 스트림은 끊기거나 바뀌지 않습니다. `screen_error` 는 보고 있는 뷰어에게만 전달됩니다.
 3. **지연 전원 버그 수정** — `power.restart/shutdown/sleep/lock` 에 `delay_sec`(0~31,536,000초) 지원. Windows 재시작·종료는 `shutdown /r|/s /t <delay_sec>` 를 그대로 넘기고 예약 메타데이터를 추적해 텔레메트리·`power.status`·`scheduled_action` 이벤트로 카운트다운을 표시. `power.cancel` 은 내부 타이머(절전·잠금)와 Windows `shutdown /a` 를 모두 취소.
 4. **최대 PC 제어 범위** — `shell.exec`, `fs.list/read/write/edit/mkdir/move/delete`, `proc.list/kill`, `app.launch`, `url.open`, `screen.capture`, `mouse.*`, `key.*`.
-5. **QR 코드 로그인** — 시작 시 터미널에 `pcremote://pair?host=<LAN_IP>&port=<PORT>&pin=<PIN>&ver=3.1.0` QR 출력(+ 평문 주소·PIN 병기). Android 앱의 **QR 촬영**(CameraX + ML Kit Barcode Scanning)으로 주소/PIN 자동 입력·자동 연결. 브라우저 PWA 는 `?pair=<pcremote://...>` 또는 `?pin=123456` URL 지원.
+5. **QR 코드 로그인 + 사진 QR** — 시작 시 터미널에 `pcremote://pair?host=<LAN_IP>&port=<PORT>&pin=<PIN>&ver=3.2.0` QR 출력(+ 평문 주소·PIN 병기). Android 앱의 **QR 촬영**(CameraX + ML Kit Barcode Scanning) 또는 **사진에서 QR 읽기**(Android Photo Picker, 저장소 권한 0개)로 주소/PIN 자동 입력·자동 연결. 브라우저 PWA 는 `?pair=<pcremote://...>` 또는 `?pin=123456` URL 지원.
 6. **자동 업데이트(PC + 앱)** — GitHub Releases 의 최신 릴리스(`pc-iot-remote.exe` / `pc-iot-remote.apk` / 선택 `SHA256SUMS.txt`)를 확인·다운로드·SHA-256 검증.
    - PC: `app.version` / `update.check` / `update.apply` 명령 + `--check-update` / `--update` / `--update-repo <owner/repo>` 플래그. Windows 는 실행 중 exe 를 `pc-iot-remote.exe.old` 로 옮기고 새 exe 를 배치한 뒤 새 프로세스를 띄우고 정상 종료(다음 시작 때 `.old` 정리).
    - 앱: 설정 탭 **업데이트** 카드(현재 버전, 저장소, 업데이트 확인, 변경 사항, 다운로드 및 설치 + 진행률, SHA-256 검증, `FileProvider` + `REQUEST_INSTALL_PACKAGES` 로 설치 화면). 앱 시작 시 6시간에 한 번 조용히 확인.
+7. **외부 접속(LTE/5G)** — `--tunnel` 이 `cloudflared tunnel --no-autoupdate --url http://127.0.0.1:<PORT>` 를 자동 실행하고 `https://<이름>.trycloudflare.com` 주소를 실시간 파싱해 **외부 접속 주소 + 외부 QR**(`pcremote://pair?url=https%3A%2F%2F...&pin=<PIN>&ver=3.2.0`)을 출력합니다. `--public-url https://remote.koharu.live` 로 직접 운영하는 Cloudflare Named Tunnel·Tailscale Funnel·리버스 프록시 주소를 그대로 쓸 수도 있습니다. 서버 종료 시 `cloudflared` 자식 프로세스를 함께 종료하고, 인터넷 노출에 맞춰 **클라이언트 IP별 PIN 5회 오답 잠금**(`CF-Connecting-IP` / `X-Forwarded-For`, 로컬 프록시에서만 신뢰)을 적용합니다.
 
 ### 실행
 
@@ -48,7 +50,7 @@ pc-iot-remote/
 ```
 Listening on http://0.0.0.0:8765/
 ========================================================
-  PC IoT Remote 3.1.0
+  PC IoT Remote 3.2.0
   PC: DESKTOP-XXXX  (Windows 11 ...)
 ========================================================
   폰에서 아래 주소를 여세요 (PC와 같은 Wi-Fi/LAN):
@@ -59,9 +61,20 @@ Listening on http://0.0.0.0:8765/
   자동 업데이트 저장소: Koharu81/pc-iot-remote
 
   QR — Android 앱의 [QR 촬영]으로 스캔하면 주소·PIN이 자동 입력됩니다:
-  pcremote://pair?host=192.168.0.12&port=8765&pin=482913&ver=3.1.0
+  pcremote://pair?host=192.168.0.12&port=8765&pin=482913&ver=3.2.0
   █▀▀▀▀▀█ ... (ANSI QR)
   (브라우저 PWA 로그인용: http://192.168.0.12:8765/?pair=pcremote%3A%2F%2Fpair%3F...)
+
+  외부 접속(Cloudflare Quick Tunnel) 시작 중… 잠시 후 외부 주소와 QR이 표시됩니다.
+
+========================================================
+  외부 접속 주소 (LTE/5G · 인터넷): https://brave-tiger-4821.trycloudflare.com
+  외부 페어링 URI: pcremote://pair?url=https%3A%2F%2Fbrave-tiger-4821.trycloudflare.com&pin=482913&ver=3.2.0
+  브라우저 PWA: https://brave-tiger-4821.trycloudflare.com/?pin=482913
+  외부 QR — Android 앱 [QR 촬영] 또는 [사진에서 QR 읽기]로 스캔:
+  █▀▀▀▀▀█ ... (ANSI QR)
+  보안: 이 주소는 PC를 인터넷에 노출합니다. 6자리 PIN을 유지하고, 5회 오답 시 해당 IP가 5분 잠깁니다.
+========================================================
 ```
 
 ### 옵션
@@ -76,6 +89,10 @@ Listening on http://0.0.0.0:8765/
 --wol-port <포트>       WOL UDP 포트 (기본 9)
 --update-repo <o/r>     자동 업데이트 저장소 (owner/repo, 설정 파일에 저장)
                         기본값 Koharu81/pc-iot-remote · 환경변수 PC_REMOTE_UPDATE_REPO · 설정 파일 %APPDATA%\pc-iot-remote\config.json
+--tunnel                Cloudflare Quick Tunnel(cloudflared) 자동 실행 → https://*.trycloudflare.com 외부 주소·QR 출력
+                        환경변수 PC_REMOTE_TUNNEL=1 · config.json { "tunnel": true } 로도 활성화
+--public-url <URL>      직접 운영하는 외부 주소 (Cloudflare Named Tunnel · Tailscale Funnel · 리버스 프록시)
+                        예: --public-url https://remote.koharu.live · 환경변수 PC_REMOTE_PUBLIC_URL · config.json { "public_url": "..." }
 --check-update          최신 릴리스 확인 후 종료 (업데이트 있으면 종료 코드 1, 실패 2)
 --update                최신 릴리스 다운로드·검증·교체·재시작 (Windows)
 -V, --version / -h, --help
@@ -91,9 +108,27 @@ Listening on http://0.0.0.0:8765/
 netsh advfirewall firewall add rule name="PC IoT Remote" dir=in action=allow protocol=TCP localport=8765
 ```
 
+### 외부 접속 (LTE/5G · Cloudflare Tunnel / 공개 URL)
+
+집 밖(모바일 데이터)에서도 PC에 연결할 수 있게 WAN 노출 경로를 제공합니다.
+
+1. **Cloudflare Quick Tunnel — `--tunnel` (또는 `PC_REMOTE_TUNNEL=1`)**
+   - `cloudflared tunnel --no-autoupdate --url http://127.0.0.1:<PORT>` 자식 프로세스를 띄우고 stdout/stderr 를 실시간으로 읽어 `https://[a-z0-9-]+\.trycloudflare\.com` URL 을 찾습니다.
+   - URL 이 나오면 터미널에 **외부 접속 주소**, `pcremote://pair?url=<퍼센트 인코딩>&pin=<PIN>&ver=3.2.0` **외부 QR**, 브라우저용 `https://.../?pin=<PIN>` 을 출력하고 서버 상태(`tunnel_url`)에 저장합니다.
+   - 서버 종료(Ctrl+C · `update.apply` · SIGTERM) 시 `cloudflared` 자식 프로세스를 `kill` + `wait` 로 정리합니다.
+   - `cloudflared` 설치 위치 탐색: `PATH` → 실행 파일 폴더(`cloudflared.exe`, `bin/cloudflared.exe`) → Windows `%LOCALAPPDATA%\Microsoft\WinGet\Links\cloudflared.exe`, `%LOCALAPPDATA%\cloudflared\cloudflared.exe`, `%PROGRAMFILES%\cloudflared\cloudflared.exe`, `C:\Cloudflared\bin\cloudflared.exe` (Linux/macOS 는 `/usr/local/bin`, `/usr/bin`, `/opt/homebrew/bin`, `~/.local/bin`).
+   - 없으면 서버는 **LAN 모드로 계속 실행**하고 한 줄 안내를 출력합니다: `winget install --id Cloudflare.cloudflared -e` 또는 https://github.com/cloudflare/cloudflared/releases/latest
+2. **직접 운영하는 공개 URL — `--public-url https://remote.koharu.live` (또는 `PC_REMOTE_PUBLIC_URL`)**
+   - Cloudflare Named Tunnel(`cloudflared tunnel run` + DNS), Tailscale Funnel, Nginx/Caddy 리버스 프록시 등 이미 HTTPS 종단이 있는 주소를 그대로 지정합니다. `wss://`·`ws://` 로 입력해도 `https://`·`http://` 로 정규화합니다.
+   - `config.json`에도 저장됩니다(`settings.set {key:"public_url"|"tunnel"}` 으로 앱에서도 변경 가능, `tunnel` 은 다음 시작부터 적용).
+3. **보안**
+   - `--tunnel` 은 PC를 인터넷에 노출합니다. 기본 6자리 랜덤 PIN(`--pin` 으로 교체 가능)을 유지하고, 필요하면 실행할 때마다 PIN을 바꾸세요.
+   - PIN 5회 오답 시 연결을 종료(4003)하는 기존 보호에 더해 **클라이언트 IP별 잠금**(10분 창 5회 실패 → 5분 잠금)을 추가했습니다. Cloudflare Tunnel 은 모든 연결이 `127.0.0.1` 에서 들어오므로, 직접 peer 가 루프백(`cloudflared`·로컬 리버스 프록시)인 경우에만 `CF-Connecting-IP` → `X-Forwarded-For` 첫 항목을 클라이언트 키로 사용하고, LAN 클라이언트처럼 비루프백 peer 가 직접 연결하면 위조 가능한 헤더를 무시합니다. 한 명이 5회 틀려도 다른 외부 사용자는 잠기지 않습니다.
+   - 외부 접속이 필요 없을 때는 `--tunnel`/`--public-url` 없이 평소처럼 실행하면 LAN 전용으로만 열립니다.
+
 ### WebSocket 프로토콜 (`/ws`)
 
-- 인증: 연결 직후 `{"type":"auth","pin":"482913"}` → 실패 5회면 종료(4003), 15초 내 미인증 시 종료(4008). 성공 응답에 `features`(volume/media/power/clipboard/screen/input/shell/fs/proc/launch/update_check/update_apply/schedule), `version`, `update_repo` 포함.
+- 인증: 연결 직후 `{"type":"auth","pin":"482913"}` → 실패 5회면 종료(4003), 15초 내 미인증 시 종료(4008). 성공 응답에 `features`(volume/media/power/clipboard/screen/input/shell/fs/proc/launch/update_check/update_apply/schedule/tunnel), `version`, `update_repo` 포함. PIN 5회 오답 시 종료(4003), IP별 5회 실패 시 5분 잠금(`locked_out` + `retry_after_sec`).
 - 텔레메트리(1초): `cpu`, `ram`, `disk`, `net`, `uptime`, `gpu`(+`gpu_error`), `volume`(+`volume_error`), **`scheduled`**(예약 전원 목록 + `remaining_sec`), `scheduled_count`.
 - 이벤트: `scheduled_action` (예약/취소/만료 시 전체 목록), `scheduled_executed` (지연 절전·잠금 실행 결과), `screen_error`.
 - 명령: `{"type":"cmd","id":"...","cmd":"...", ...인자}` → `{"type":"result","id":"...","ok":true,"data":{...}}`
@@ -106,7 +141,7 @@ netsh advfirewall firewall add rule name="PC IoT Remote" dir=in action=allow pro
 | 화면 | `screen.start{fps?,quality?,scale?,monitor?}`, `screen.stop`, `screen.config{fps?,quality?,scale?,monitor?}`, `screen.capture{quality?,scale?,monitor?}` (단일 JPEG base64), `screen.monitors` (모니터 목록 + `virtual_desktop`) |
 | 입력 | `mouse.move{x,y}`(가상 데스크톱 기준 절대 0~1) / `{x,y,monitor?}`(모니터 내부 기준 0~1) / `{dx,dy}`(상대), `mouse.click{button?,double?}`, `mouse.down/up{button?}`, `mouse.scroll{dy,dx}`, `key.type{text}`, `key.press{combo}` |
 | 셸/파일/프로세스 | `shell.exec{command,shell?,cwd?,timeout_sec?}`, `fs.list{path?,depth?}`, `fs.read{path,offset_line?,max_lines?}`, `fs.write{path,content,create_dirs?}`, `fs.edit{path,old_text,new_text,replace_all?}`, `fs.mkdir{path}`, `fs.move{src,dst}`, `fs.delete{path,recursive?}`, `proc.list{filter?,limit?}`, `proc.kill{pid?|name?}`, `app.launch{target,args?}`, `url.open{url}` |
-| 앱/설정/업데이트 | `app.version`, `settings.get`, `settings.set{key:"update_repo",value}`, `update.check{repo?}`, `update.apply{repo?}` |
+| 앱/설정/업데이트 | `app.version`(`tunnel`, `tunnel_url`, `public_url`, `remote_url` 포함), `settings.get`, `settings.set{key:"update_repo"|"public_url"|"tunnel",value}`, `update.check{repo?}`, `update.apply{repo?}` |
 
 **전원 지연 규칙**
 - `delay_sec` 은 0~31,536,000 정수(초). 생략 시 재시작/종료는 30초(안전 창), 절전/잠금은 0(즉시).
@@ -162,8 +197,8 @@ cargo build --release --locked
 cargo test --locked
 ```
 
-- 단위 테스트 67개: `args`(6), `control`(7), `schedule`(6, 지연 예약·취소·교체·브로드캐스트), `screen`(9: 설정 클램프 경계·v3 프레임 헤더(원점/모니터 크기)·구버전 v2 헤더 호환·**멀티모니터 가상 데스크톱 좌표 매핑**(오른쪽/음수 원점/단일)·박스 스케일·JPEG 인코딩·비Windows 오류), `input`(4, 키 조합 파서·인자 검증·`mouse.move{monitor}` 검증·비Windows), `fsops`(4, EOF 이후 라인 범위·한글 줄 읽기 포함), `shell`(5, 타임아웃·출력 절단·**MB 문자 경계 안전 절단**·UTF-8), `procs`(3), `update`(10, semver·릴리스 파싱·SHA-256·로컬 HTTP 목·리다이렉트·체크섬 불일치), `sha256`(1, 표준 벡터), `wol`(2), `gpu`(4), `qr`(1), `netinfo`(1), `main`(1), `telemetry` 포함.
-- E2E 16개 (`tests/e2e.rs`): 정적 PWA 서빙, PIN 인증/오류/5회 잠금(4003), 텔레메트리 스키마(+`scheduled`), 2클라이언트 동일 브로드캐스트, ping/pong, 잘못된 메시지, 명령 검증, confirm 필수 + `delay_sec` 범위 검증, 비Windows `unsupported`, 수집기 재기동, `--wol`, CLI, **v2/v3**: `app.version`/features/예약 상태, WS 경유 `fs.write→read→edit→list→delete`·`proc.list`·`shell.exec(sh)`·settings·`screen.start` unsupported, 페어링 QR 배너(`pcremote://pair?...`+`?pair=`+ANSI QR), **무클라이언트 유휴 CPU 검증**.
+- 단위 테스트 75개: `args`(7), `control`(7), `tunnel`(4 — cloudflared 로그 URL 추출·외부 QR/페어링 URI·공개 URL 정규화·설치 위치 탐색), `ws`(2 — 프록시 클라이언트 IP 키·IP별 PIN 잠금), `update`(11 — config.json 왕복 보존 포함), `schedule`(6, 지연 예약·취소·교체·브로드캐스트), `screen`(9: 설정 클램프 경계·v3 프레임 헤더(원점/모니터 크기)·구버전 v2 헤더 호환·**멀티모니터 가상 데스크톱 좌표 매핑**(오른쪽/음수 원점/단일)·박스 스케일·JPEG 인코딩·비Windows 오류), `input`(4, 키 조합 파서·인자 검증·`mouse.move{monitor}` 검증·비Windows), `fsops`(4, EOF 이후 라인 범위·한글 줄 읽기 포함), `shell`(5, 타임아웃·출력 절단·**MB 문자 경계 안전 절단**·UTF-8), `procs`(3), `update`(10, semver·릴리스 파싱·SHA-256·로컬 HTTP 목·리다이렉트·체크섬 불일치), `sha256`(1, 표준 벡터), `wol`(2), `gpu`(4), `qr`(1), `netinfo`(1), `main`(1), `telemetry` 포함.
+- E2E 18개 (`tests/e2e.rs`): 정적 PWA 서빙, PIN 인증/오류/5회 잠금(4003), 텔레메트리 스키마(+`scheduled`), 2클라이언트 동일 브로드캐스트, ping/pong, 잘못된 메시지, 명령 검증, confirm 필수 + `delay_sec` 범위 검증, 비Windows `unsupported`, 수집기 재기동, `--wol`, CLI, **v2/v3**: `app.version`/features/예약 상태, WS 경유 `fs.write→read→edit→list→delete`·`proc.list`·`shell.exec(sh)`·settings·`screen.start` unsupported, 페어링 QR 배너(`pcremote://pair?...`+`?pair=`+ANSI QR), **무클라이언트 유휴 CPU 검증**, **v3.2.0**: `--public-url` 외부 배너·외부 QR, 터널 프록시(`CF-Connecting-IP`) IP별 잠금 격리.
 - Rust 컴파일러 경고 0개 (Linux x86_64 / Windows gnullvm 모두).
 
 ---
@@ -175,10 +210,11 @@ cargo test --locked
 폰 Chrome에서 `http://<PC IP>:8765/` → PIN 입력(또는 `http://<PC IP>:8765/?pair=<pcremote://...>` 링크/QR) → "홈 화면에 추가". 라이트/다크 자동, 자동 재연결.
 - v1 기능(텔레메트리, 볼륨, 미디어, 전원, 클립보드) + **전원 지연 선택(즉시/30초/5분/30분/1시간/3시간)** + **예약 카운트다운** + **원격 화면**(바이너리 프레임, 터치패드/직접 터치, 왼쪽·오른쪽 클릭, 텍스트 입력/키 버튼, 모니터·화질·크기·FPS 선택, FPS 표시).
 
-### 방법 B — Android 네이티브 앱 (`android/`, 패키지 `live.koharu.pcremote`, v3.1.0)
+### 방법 B — Android 네이티브 앱 (`android/`, 패키지 `live.koharu.pcremote`, v3.2.0)
 
-- Kotlin 2.1.20 + Jetpack Compose, `minSdk 26`, `targetSdk 35`, `versionCode 4` / `versionName 3.1.0`. `pc-iot-remote.apk` 를 폰에 복사하거나 `adb install pc-iot-remote.apk` (v3 서명 키는 공개 저장소에 포함되지 않습니다 — 아래 서명 항목 참고).
-- **연결 화면**: PC 주소/PIN 직접 입력 또는 **[QR 촬영으로 자동 연결]** (CameraX + ML Kit Barcode Scanning, 카메라 권한 거부 시 안내·재요청). `pcremote://pair?...` 와 `http://ip:port/?pin=...` 모두 인식. 성공 시 저장 후 즉시 연결.
+- Kotlin 2.1.20 + Jetpack Compose, `minSdk 26`, `targetSdk 35`, `versionCode 5` / `versionName 3.2.0`. `pc-iot-remote.apk` 를 폰에 복사하거나 `adb install pc-iot-remote.apk` (v3 서명 키는 공개 저장소에 포함되지 않습니다 — 아래 서명 항목 참고).
+- **연결 화면(v3.2.0)**: PC 주소/PIN 직접 입력 또는 **[QR 촬영] / [사진에서 QR 읽기]** (CameraX + ML Kit Barcode Scanning, 카메라 권한 거부 시에도 사진 QR은 사용 가능). 주소는 `192.168.0.10:8765`(LAN, 기본 `:8765`)와 `https://xxx.trycloudflare.com` / `remote.koharu.live` / `wss://...`(외부, 자동으로 `wss://.../ws`, `:8765` 를 붙이지 않음) 모두 지원. QR 은 `pcremote://pair?host=..&port=..&pin=..`, `pcremote://pair?url=<인코딩된 https://...>&pin=..&ver=..`, `https://.../?pin=..`, `wss://...?pin=..`, `http://ip:port/?pin=..` 모두 인식하며, 사진 QR 도 동일한 `QrPayload.parse` → 저장 → 자동 연결 경로를 탑니다. QR 을 찾지 못하면 `사진에서 QR 코드를 찾지 못했어요…`, 페어링 QR 이 아니면 `PC Remote 페어링 QR 코드가 아니에요.`, 로드 실패 시 `사진을 불러오지 못했어요…` 토스트를 표시합니다.
+  - **사진에서 QR 읽기**: `ActivityResultContracts.PickVisualMedia()`(Photo Picker, 저장소 권한 0개) → 선택한 `Uri` 를 `Dispatchers.Default`/`IO` 에서 `InputImage.fromFilePath(context, uri)` + `BarcodeScanning`(QR 코드)으로 디코드하고 `scanner.close()` 로 정리합니다. 연결 화면의 `사진에서 QR 읽기` 버튼과 QR 스캐너 화면(카메라 오버레이·권한 거부 화면) 양쪽에 있습니다.
 - **리모컨 탭**: v1 기능 + 전원 지연 칩(즉시/30초/5분/30분/1시간/3시간) + 확인 다이얼로그에 정확한 지연(`3시간 (10,800초) 뒤 · HH:mm:ss 예정`) + **예약된 전원 작업 카드**(남은 시간 카운트다운, 예약 취소).
 - **화면 탭**: 원격 화면 캔버스.
   - **전체 화면 모드(v3.1.0)**: 미리보기 화면을 탭하면(또는 카드의 `전체 화면` 버튼) 앱 헤더·탭바와 Android 상태/내비게이션 바를 숨긴 몰입형 전체 화면으로 열립니다. `WindowInsetsControllerCompat` + `BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE`, 나올 때 `DisposableEffect` 로 시스템 바 복원, Android 뒤로 가기·`✕ 닫기` 로 종료. 전체 화면 안에서 터치패드/직접 터치 전환, 왼쪽/오른쪽 클릭, 키보드 패널(텍스트·키 버튼), `가로/세로 화면` 회전, `−/+/1:1` 확대·이동, 핀치 줌·팬이 모두 동작합니다.
@@ -196,7 +232,7 @@ cargo test --locked
   - **대화 목록(스레드)** — 로컬 JSON 파일(`filesDir/conversations.json`)에만 저장(외부 전송 없음, 최근 30개·스레드당 200턴·단계 출력 600자 상한). AI 탭 헤더의 **대화 목록 / 새 대화** 버튼, 목록 시트에 제목·메시지 수·마지막 시각·삭제. 첫 응답이 끝나면 Gemini Nano로 **16자 이내 한국어 제목**을 자동 요약(따옴표·구두점·라벨 제거, 실패/미지원 시 첫 질문 앞 16자 폴백).
   - **동적 추천 질문 칩** — 입력창 위 칩을 상황(텔레메트리·예약 전원·최근 명령/결과·시간대 아침/낮/저녁/밤/새벽·알림 수)에 맞춰 Gemini Nano가 JSON 배열(최대 4개, 각 20자)로 생성. 갱신 트리거는 AI 탭 진입·명령 완료·큰 상태 변화(쿨다운 90초)·`추천 새로고침` 버튼(2초)이며 미지원/실패 시 스마트 로컬 폴백(`음소거 풀어줘`, `프로세스 상위 목록 보여줘`, `전원 예약 취소해줘`, `방금 온 알림 정리해줘` 등).
   - **기기 알림 수집·요약 (`NotificationListenerService`)** — `RemoteNotificationListener` 가 게시된 알림을 **기기 메모리 링버퍼 최대 150건**에만 보관(그룹 요약·진행 중·포그라운드 알림 제외, 30초 내 동일 내용 병합). 외부 전송 없음, `알림 기록 지우기` 버튼 제공. AI 탭·설정 탭의 **알림 접근 권한 켜기** 버튼이 `ACTION_NOTIFICATION_LISTENER_SETTINGS` 를 엽니다. 로컬 도구 `notifications.list`/`notifications.summarize` 로 앱 별칭(`카톡/카카오톡→com.kakao.talk`, `디코/디스코드→com.discord`, `인스타→com.instagram.android`, `문자/메시지→메시징 앱`, `메일/지메일→Gmail 등`, `유튜브→com.google.android.youtube`, `텔레그램/밴드/네이버/토스/쿠팡/스팀`) 또는 앱 라벨 부분 일치로 필터링한 알림을 컨텍스트로 넣어 Gemini Nano가 요약(미지원 시 깔끔한 최근 목록 반환).
-- **설정 탭**: 업데이트 카드(현재 `v3.1.0`, 저장소, 확인, 변경 사항, 다운로드 및 설치 + 진행률, `알 수 없는 앱 설치` 권한 안내), 알림 접근 카드, 정보(앱/서버 버전·OS·주소).
+- **설정 탭**: 업데이트 카드(현재 `v3.2.0`, 저장소, 확인, 변경 사항, 다운로드 및 설치 + 진행률, `알 수 없는 앱 설치` 권한 안내), 알림 접근 카드, 정보(앱/서버 버전·OS·주소).
 
 #### Android 빌드
 
@@ -213,7 +249,7 @@ cd android
   - 로컬 서명 릴리스 빌드 예: `KEYSTORE_PATH=$PWD/pcremote-release.jks KEYSTORE_PASSWORD=... KEY_ALIAS=pcremote KEY_PASSWORD=... ./gradlew :app:assembleRelease` 또는 `android/keystore.properties` 사용. `apksigner verify --print-certs` 로 v2 서명 확인.
 - R8 활성화로 `android/gradle.properties` 의 JVM 힙을 너무 낮게 잡으면 R8 이 느려집니다. 현재 파일은 샌드박스 메모리 제약에 맞춰 `-Xmx1024m` 으로 두었고, 릴리스 워크플로가 CI 러너에서 `org.gradle.jvmargs` 를 `-Xmx2560m ...` 으로 자동 치환합니다.
 - `proguard-rules.pro` 는 ML Kit GenAI/Barcode 리플렉션 전체 keep + CameraX/OkHttp/Compose 의 공개 API 및 consumer rule(AAR 내 `proguard.txt` / `META-INF/proguard/okhttp3.pro`) 확인 대한 보완 keep + org.json + 앱 JSON 모델(`net/ai/notif/update`·상태 클래스)을 유지합니다(대형 SDK 전체 `-keep class ** { *; }` 는 R8 메모리 폭주로 빌드 실패하여 피함).
-- 단위 테스트 57개: `PlannerTest`(12), `AgentPlannerTest`(13 — 일반 대화 vs 도구 호출 분기, 도구 스키마, 자율성 모드, 추천 칩, 원거리 예약 시간 오버플로), `DelayParserTest`(9 — `1시간반`/`2시간30분`/`한 시간 반`/`하루`/`2주`, `내일`·`아침 8시`·`한 달`·`삼십 분`·`1.5시간`·오버플로→Ambiguous, `0초`→Parsed(0), 모델 지연 덮어쓰기), `ConversationStoreTest`(6 — 제목 정제·서로게이트 안전 16자 절단·상한(30개/200턴)·공백 JSON), `NotificationFilterTest`(3 — 유니코드 공백 정규화·앱 별칭·필터·포맷), `QrPayloadTest`(6 — `pcremote://pair?...` 엄격 검증·퍼센트 디코딩·IPv6·v2/v3 바이너리 프레임 헤더·업데이트 파싱), `ScreenTouchTest`(8 — 멀티모니터 직접 터치 좌표 매핑·레거시 폴백·VirtualDesktop/MonitorInfo 파싱).
+- 단위 테스트 79개: `PlannerTest`(12), `AgentPlannerTest`(19), `LocalIntentRouterTest`(7), `DelayParserTest`(9), `ConversationStoreTest`(7), `NotificationFilterTest`(3), `ScreenTouchTest`(8), `QrPayloadTest`(8 — v3.2.0 `url=` 외부 터널 QR·`https://`/`wss://` 직접 URL·퍼센트 인코딩·커스텀 포트·v2/v3 프레임 헤더·업데이트 파싱), `WsUrlTest`(3 — `https://`→`wss://.../ws`, `http://`→`ws://.../ws`, 평문 IP→`ws://IP:8765/ws`, TLS 터널에 `:8765` 미부착, 맨 도메인→`wss://host/ws`), `PhotoQrResultTest`(3 — 사진 QR 결과 분류 Found/NoQr/InvalidPayload).
 
 #### 실기기(갤럭시 S26 울트라 / Windows PC) 첫 실행 확인 체크리스트
 
@@ -227,9 +263,11 @@ cd android
 6. **R8 적용 릴리스 APK** — R8 빌드·서명 검증은 완료했지만 실기기에서 ML Kit GenAI(모델 다운로드·생성)·Barcode·CameraX 가 축소 빌드에서도 정상 동작하는지(리플렉션 크래시가 나면 `proguard-rules.pro` 에 해당 클래스 keep 추가).
 7. **알림 접근(NotificationListenerService)** — 권한 켜기 후 카톡/디코 알림이 실제로 링버퍼에 잡히는지(Android 13+ 에서 "제한된 설정" 안내가 나오면 허용 필요), 잠금 화면 알림의 민감 정보 노출 여부.
 8. **Gemini Nano 에이전트 루프 품질** — 6단계 도구 연쇄가 실제 모델에서 잘 동작하는지, 일반 대화와 도구 호출 분기, 제목 요약·추천 칩 JSON 준수율(실패 시 로컬 폴백 동작).
-9. **자동 업데이트 저장소** — 기본 `Koharu81/pc-iot-remote` 는 공개이며 `v3.1.0` 릴리스(`pc-iot-remote.exe`, `pc-iot-remote.apk`, `SHA256SUMS.txt`)가 게시되어 있습니다. `--check-update` 로 API 응답 파싱을 확인했지만, Windows 에서의 실제 `update.apply`(exe 자기 교체)와 앱의 설정 탭 업데이트 다운로드·설치는 실기기에서 확인이 필요합니다.
+9. **자동 업데이트 저장소** — 기본 `Koharu81/pc-iot-remote` 는 공개이며 `v3.2.0` 릴리스(`pc-iot-remote.exe`, `pc-iot-remote.apk`, `SHA256SUMS.txt`)가 게시되어 있습니다. `--check-update` 로 API 응답 파싱을 확인했지만, Windows 에서의 실제 `update.apply`(exe 자기 교체)와 앱의 설정 탭 업데이트 다운로드·설치는 실기기에서 확인이 필요합니다.
 10. **`알 수 없는 앱 설치` 권한** — 설정으로 이동해 허용 후 설치 화면(FileProvider URI)이 정상적으로 뜨는지.
 11. **최초 실행 시 Windows 방화벽 허용**과 폰·PC 같은 Wi‑Fi(LAN) 여부.
+12. **외부 접속(`--tunnel` / `--public-url`) 실기기 검증** — 이 샌드박스에는 `cloudflared` 가 없어 실제 Quick Tunnel 생성·LTE/5G 회선에서의 `wss://*.trycloudflare.com` 연결·종료 시 자식 프로세스 정리·`CF-Connecting-IP` 기반 IP별 잠금은 단위/E2E(헤더 시뮬레이션)로만 검증했습니다. Windows PC에서 `winget install --id Cloudflare.cloudflared -e` 후 `pc-iot-remote.exe --tunnel` 으로 외부 주소·QR 생성과 폰 모바일 데이터 접속을 확인해야 합니다. Named Tunnel/Tailscale Funnel 주소도 실제 HTTPS 종단에서 확인 필요.
+13. **사진에서 QR 읽기(Photo Picker)** — Android Photo Picker UI, 갤러리 사진(스크린샷·캡처)에서 `InputImage.fromFilePath` + ML Kit QR 디코드, R8 축소 APK 에서의 동작, 권한 요청 없는 흐름은 실기기(갤럭시) 확인이 필요합니다. 디코드 결과 분류(Found/NoQr/InvalidPayload)는 JVM 단위 테스트로 검증했습니다.
 
 ### 알려진 제한
 
@@ -237,6 +275,16 @@ cd android
 - 안드로이드 앱은 `aapt2`/R8 산출물에 ARM ABI 만 포함(에뮬레이터 x86 은 릴리스 APK 에서 미지원).
 - 업데이트 확인은 GitHub API 비인증 요청(시간당 60회 한도) — 앱은 6시간에 한 번 자동 확인.
 - 서로 다른 스트림 설정의 뷰어가 동시에 여러 명이면 설정 그룹별로 순차 캡처하므로 각 그룹의 실효 FPS 가 낮아질 수 있습니다(일반적 폰 1대 사용에서는 영향 없음).
+
+### v3.2.0 변경 사항 (외부 터널·사진 QR)
+
+- **LTE/5G 외부 접속 (`--tunnel`)** — `cloudflared tunnel --no-autoupdate --url http://127.0.0.1:<PORT>` 자동 실행, `https://<이름>.trycloudflare.com` URL 실시간 파싱, 외부 접속 주소·외부 QR(`pcremote://pair?url=<퍼센트 인코딩 https://...>&pin=<PIN>&ver=3.2.0`)·브라우저 PWA 주소(`https://.../?pin=<PIN>`) 출력, 서버 종료 시 `cloudflared` 정리. `cloudflared` 가 없으면 설치 안내(`winget install --id Cloudflare.cloudflared -e`, GitHub 릴리스 URL)만 출력하고 LAN 서버는 계속 실행.
+- **공개 URL (`--public-url`)** — Cloudflare Named Tunnel·Tailscale Funnel·리버스 프록시 주소를 직접 지정. `PC_REMOTE_PUBLIC_URL`, `config.json`(`tunnel`, `public_url`), `settings.set{key:"public_url"|"tunnel"}` 으로도 설정. `app.version`/`settings.get`/`features.tunnel` 에 `tunnel_url`·`public_url`·`remote_url` 노출.
+- **인터넷 노출 보호** — 클라이언트 IP별 PIN 잠금(10분 창 5회 실패 → 5분 잠금, `locked_out` + `retry_after_sec`). 로컬 루프백 프록시(`cloudflared` 등)에서만 `CF-Connecting-IP`/`X-Forwarded-For` 를 신뢰하고 직접 LAN 연결의 위조 헤더는 무시해, 터널 뒤 한 명의 오답이 전체를 잠그거나 잠금이 우회되지 않게 함.
+- **Android 외부 주소 입력·정규화** — `https://xxx.trycloudflare.com`·`remote.koharu.live`·`wss://...` 입력 시 `wss://<host>[:port]/ws` 로 자동 연결(터널 URL 에 `:8765` 를 붙이지 않음). 맨 IPv4/로컬호스트는 종전처럼 `ws://IP:8765/ws`.
+- **QR 페이로드 확장** — `QrPayload` 가 `pcremote://pair?url=<인코딩된 https/wss URL>&pin=...&ver=...` 와 `https://.../?pin=...`, `wss://...?pin=...`, `?pair=` 중첩을 모두 파싱(커스텀 포트·443 기본 포트 처리 포함).
+- **사진에서 QR 읽기** — `ActivityResultContracts.PickVisualMedia()`(Photo Picker, 저장소 권한 0개)로 고른 사진을 `Dispatchers.Default`/`IO` 에서 `InputImage.fromFilePath` + ML Kit `BarcodeScanning`(QR)으로 디코드 → 동일한 `QrPayload.parse` → 저장 → 자동 연결. 연결 화면과 QR 스캔 화면(카메라 오버레이·권한 거부 화면) 모두에 `사진에서 QR 읽기` 버튼 추가, QR 없음/로드 실패/비페어링 QR 한국어 토스트 안내.
+- **버전/문서** — Rust·Android `3.2.0` (`versionCode 5`), PWA 서비스워커 캐시 `pc-iot-remote-v3.2.0`, ProGuard 에 `InputImage`/`BarcodeScanning`/`qr` 패키지 keep 추가, README 외부 접속·보안·실기기 체크리스트 갱신.
 
 ### v3.1.0 변경 사항 (실기기 피드백)
 

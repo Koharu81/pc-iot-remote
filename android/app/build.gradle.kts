@@ -15,8 +15,8 @@ android {
         applicationId = "live.koharu.pcremote"
         minSdk = 26
         targetSdk = 35
-        versionCode = 4
-        versionName = "3.1.0"
+        versionCode = 5
+        versionName = "3.2.0"
         resourceConfigurations += listOf("ko", "en")
         // Release APK 크기 최적화: 실기기(ARM)만 포함하고 에뮬레이터용 x86 네이티브 라이브러리는 제외
         ndk {
